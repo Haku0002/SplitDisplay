@@ -2,6 +2,9 @@
 
 Turn one physical display into several **real** Windows monitors.
 
+> **SplitDisplay is free.** This repository is the only place it is published, and the current version is always on
+> the [releases page](https://github.com/Haku0002/SplitDisplay/releases).
+
 > Vibe-coded with [Claude](https://claude.com/claude-code): the driver, compositor, reverse engineering and docs were
 > written by Claude (Anthropic) under the direction of the maintainer, and tested on real hardware.
 
