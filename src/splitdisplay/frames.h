@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 #pragma once
 // Consumer side of the driver's frame rings: attaching to shared textures, deciding what
 // actually needs copying for a given back buffer (whole region, dirty rects only, a

@@ -1,3 +1,9 @@
+// SplitDisplay indirect display driver, derived from Microsoft's IddSampleDriver sample.
+// Licensed under the Microsoft Public License: see the LICENSE file in this directory.
+// Copyright (c) Microsoft Corporation
+// Copyright (c) 2026 Haku0002
+// SPDX-License-Identifier: MS-PL
+
 #pragma once
 
 #include <windows.h>

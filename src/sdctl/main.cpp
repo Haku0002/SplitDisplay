@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // sdctl: install/remove the SplitDisplay driver and drive its virtual monitors by hand.
 //
 //   sdctl driver-install <path\to\SplitDisplayIdd.inf>

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // Settings window, shown when splitdisplay.exe is started without arguments.
 //
 // Four tabs under the title:

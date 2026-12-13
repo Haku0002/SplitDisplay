@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // Unit tests for the update path: picking the release package and its checksum out of a GitHub
 // API response, SHA-256, and staging a package (copy, verify, extract). No network, no elevation.
 // Run: build\Release\update_test.exe

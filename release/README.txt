@@ -43,3 +43,8 @@ Requirements
   Developed and tested on an NVIDIA RTX 4060. AMD and Intel should work but are untested.
 
 Source, issues and details: https://github.com/Haku0002/SplitDisplay
+
+Copyright (C) 2026 Haku0002. SplitDisplay is free software under the GNU General
+Public License, version 3, and comes with no warranty. Its driver is under the
+Microsoft Public License. The license texts are in the release package (LICENSE.txt,
+LICENSE-driver.txt, THIRD_PARTY_NOTICES.txt) and at the address above.

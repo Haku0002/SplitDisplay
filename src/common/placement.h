@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 #pragma once
 // Desktop placement of one panel's split monitors: pure geometry, no display access, shared by
 // the session and the unit tests. `regions` are the monitors' rectangles on the panel, `now`

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // Standalone single-file graphical installer for SplitDisplay.
 // Embeds the release zip as RCDATA resource 101, extracts it to a staging folder under
 // %ProgramFiles%\SplitDisplay, and runs install.ps1 from there.

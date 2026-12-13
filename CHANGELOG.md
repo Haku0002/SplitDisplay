@@ -2,6 +2,15 @@
 
 Releases 0.4.1 - 0.5.0 were short-lived fix-up builds and have been withdrawn; their entries are kept below.
 
+## Unreleased
+
+- License: SplitDisplay is now under the GNU General Public License, version 3 (GPL-3.0-only); it was MIT. The
+  driver stays outside the GPL: it is derived from Microsoft's IddSampleDriver sample and so is under the
+  Microsoft Public License, like that sample. The notices used to call the sample MIT, which was wrong; they are
+  corrected, the Microsoft copyright notice is back in the driver source, and `driver/LICENSE` has the license
+  text. The two headers that the driver and the application share (`protocol.h`, `ring.h`) remain MIT. Releases
+  up to 0.6.0 keep the license they were published under.
+
 ## 0.6.0
 
 The settings window is organised in tabs, and the findings of a code review are fixed. Checked on hardware in

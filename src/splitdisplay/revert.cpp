@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // Giving panels back to the desktop: the revert and stop commands, crash and hang dumps, and the
 // watchdog process that reverts when the compositor dies or hangs.
 

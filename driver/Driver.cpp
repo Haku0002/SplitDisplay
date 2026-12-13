@@ -1,7 +1,13 @@
 /*++
     SplitDisplay indirect display driver.
 
-    Derived from the Microsoft IddSampleDriver (MIT). Exposes up to sixteen virtual monitors that are
+    Copyright (c) Microsoft Corporation
+    Copyright (c) 2026 Haku0002
+
+    SPDX-License-Identifier: MS-PL
+    Licensed under the Microsoft Public License: see the LICENSE file in this directory.
+
+    Derived from Microsoft's IddSampleDriver sample. Exposes up to sixteen virtual monitors that are
     plugged on demand through the shared-memory contract in protocol.h, and republishes every
     desktop frame into a ring of shared textures consumed by the SplitDisplay compositor.
 --*/

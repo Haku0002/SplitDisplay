@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // splitdisplay: turns physical displays into several native Windows monitors each.
 //
 //   splitdisplay run [--test SECONDS]   plug virtual monitors, take over the panels, composite;

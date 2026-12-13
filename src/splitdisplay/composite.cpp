@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // Exclusive-mode compositor: owns a panel through DisplayManager and scans the frames of its split
 // monitors out on it. Also the checks both compositors use (driver liveness, monitor signal) and
 // the emergency hotkey thread.

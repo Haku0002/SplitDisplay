@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 #pragma once
 
 // The "SplitDisplay" logon task, managed through the Task Scheduler COM API (schtasks output is

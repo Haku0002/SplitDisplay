@@ -263,5 +263,16 @@ Taking over your only display is risky, so there are several layers of protectio
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Contains code derived from Microsoft's MIT-licensed Windows samples, see
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+SplitDisplay is free software under the GNU General Public License, version 3 (GPL-3.0-only): see
+[LICENSE](LICENSE). Anyone may use, change and redistribute it, as long as the copyright notices stay and whoever
+receives it also gets the source code under the same license.
+
+Two parts have other terms:
+
+- `driver/` is derived from Microsoft's IddSampleDriver sample and is under the Microsoft Public License, as the
+  sample is: see [driver/LICENSE](driver/LICENSE). The driver is a separate program, loaded by Windows; it and
+  SplitDisplay exchange data through shared memory and shared textures.
+- `src/common/protocol.h` and `src/common/ring.h` describe that exchange and are under the MIT License (the text is
+  at the top of each file), so that both sides may include them.
+
+Other code this project builds on is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

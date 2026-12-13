@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // Unit tests for the layout tree (no display access). Run: build\Release\layout_test.exe
 #include <algorithm>
 #include <algorithm>

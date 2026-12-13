@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // Unit tests for the frame ring slot logic (protocol.h / ring.h). Simulates the
 // producer consumer dance without a GPU: the producer must never write the buffer
 // that is published as latest or reserved by the reader.

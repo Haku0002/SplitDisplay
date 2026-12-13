@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 #pragma once
 // SHA-256 through Windows CNG, as 64 lowercase hex digits. Used to check a release package
 // before it is installed.

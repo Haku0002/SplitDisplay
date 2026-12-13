@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 #pragma once
 // Window-mode desktop guard: the physical panels stay on the desktop, parked in a corner
 // behind their compositor windows. The guard keeps the cursor and stray application

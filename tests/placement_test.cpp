@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // Unit tests for the desktop placement of a panel's split monitors (no display access).
 // Run: build\Release\placement_test.exe
 #include <cstdio>

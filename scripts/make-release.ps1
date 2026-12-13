@@ -36,6 +36,7 @@ foreach ($f in 'Install.cmd', 'install.ps1', 'Uninstall.cmd', 'uninstall.ps1', '
     Copy-Item (Join-Path $root "release\$f") $stage
 }
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE.txt')
+Copy-Item (Join-Path $root 'driver\LICENSE') (Join-Path $stage 'LICENSE-driver.txt')
 Copy-Item (Join-Path $root 'THIRD_PARTY_NOTICES.md') (Join-Path $stage 'THIRD_PARTY_NOTICES.txt')
 
 & (Join-Path $root 'scripts\sign-binaries.ps1') -Files (

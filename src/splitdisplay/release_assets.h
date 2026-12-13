@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 #pragma once
 // Picks the installable files out of a GitHub "release" API response. Plain string code without
 // any Windows dependency, so it is unit tested (tests/update_test.cpp).

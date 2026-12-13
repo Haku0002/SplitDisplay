@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 // The "run" command: finds the configured panels, plugs their split monitors, starts one compositor
 // per panel (composite.cpp, composite_window.cpp) and supervises the session until it ends, then
 // gives the panels back. Also holds the state the compositors share with the session loop.

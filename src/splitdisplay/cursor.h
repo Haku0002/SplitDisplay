@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Haku0002
+
 #pragma once
 // Hardware cursor, compositor side: reads the cursor the driver takes over from the OS
 // (SdCursorShared, see protocol.h) and draws it on top of the composed panel image.
