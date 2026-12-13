@@ -10,7 +10,7 @@ Install
   Double-click Install.cmd and accept the administrator prompt. The display to
   split is detected automatically; with several displays, click the one to split
   in the settings window that opens. SplitDisplay starts right away, and again
-  every time you sign in.
+  every time you sign in (the General tab of the settings window turns that off).
 
   The installer signs the bundled driver with a certificate created on your PC,
   then deletes that certificate's private key. Test-signing mode is not used.

@@ -12,6 +12,8 @@
 
 #include "embedded_scripts.h" // generated from release/ by CMakeLists.txt
 #include "log.h"
+#include "release_assets.h"
+#include "sha256.h"
 #include "shm.h"
 
 #ifndef SD_VER_MAJOR
@@ -83,33 +85,60 @@ std::tuple<int, int, int> FileVersionOf(const std::wstring& path)
     return { (int)HIWORD(ffi->dwFileVersionMS), (int)LOWORD(ffi->dwFileVersionMS), (int)HIWORD(ffi->dwFileVersionLS) };
 }
 
-// Minimal JSON string-field extractor for GitHub Releases API responses.
-std::string ExtractJsonString(const std::string& json, const char* key, size_t startPos = 0, size_t* nextPos = nullptr)
+// The installer runs elevated and starts other programs. They are named by full path: one found
+// through the search path (the folder of this exe, the current folder) is not to be trusted there.
+std::wstring SystemDir()
 {
-    std::string needle = std::string("\"") + key + "\"";
-    size_t pos = json.find(needle, startPos);
-    if (pos == std::string::npos) return "";
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos) return "";
-    pos = json.find('"', pos + 1);
-    if (pos == std::string::npos) return "";
-    std::string out;
-    for (size_t i = pos + 1; i < json.size(); i++)
+    wchar_t p[MAX_PATH] = {};
+    GetSystemDirectoryW(p, MAX_PATH);
+    return p;
+}
+
+std::wstring PowerShellExe()
+{
+    return SystemDir() + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
+}
+
+std::wstring ProgramDir()
+{
+    wchar_t pf[MAX_PATH] = {};
+    ExpandEnvironmentStringsW(L"%ProgramFiles%\\SplitDisplay", pf, MAX_PATH);
+    return pf;
+}
+
+// Runs a command line without a window and waits for it; true if it exited with 0 in time.
+bool RunHidden(std::wstring cmd, DWORD timeoutMs)
+{
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
+    WaitForSingleObject(pi.hProcess, timeoutMs);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+// Deletes a folder and everything in it. Links to other folders are removed, never followed.
+void RemoveTree(const std::wstring& dir)
+{
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE)
     {
-        char c = json[i];
-        if (c == '\\' && i + 1 < json.size())
+        do
         {
-            out += json[++i];
-            continue;
-        }
-        if (c == '"')
-        {
-            if (nextPos) *nextPos = i + 1;
-            return out;
-        }
-        out += c;
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring path = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path.c_str(), fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW(path.c_str());
+            else if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) RemoveDirectoryW(path.c_str());
+            else RemoveTree(path);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
     }
-    return "";
+    RemoveDirectoryW(dir.c_str());
 }
 
 bool WriteUtf8File(const std::wstring& path, const char* text)
@@ -216,8 +245,10 @@ bool FindLocalPayload(LocalSourcePaths& out)
     return !out.splitdisplayExe.empty() && !out.sdctlExe.empty() && !out.driverDll.empty() && !out.driverInf.empty();
 }
 
+// sha256Out receives the SHA-256 of the bytes as they came off the network (not of the file, which
+// sits in a folder other programs can write to).
 bool DownloadUrlToFile(const std::wstring& url, const std::wstring& destPath,
-    const std::function<void(uint64_t, uint64_t)>& onProgress, std::wstring& errOut)
+    const std::function<void(uint64_t, uint64_t)>& onProgress, std::wstring& sha256Out, std::wstring& errOut)
 {
     URL_COMPONENTS uc{ sizeof(uc) };
     wchar_t host[256] = {}, path[2048] = {};
@@ -272,6 +303,7 @@ bool DownloadUrlToFile(const std::wstring& url, const std::wstring& destPath,
 
     std::vector<BYTE> buf(64 * 1024);
     uint64_t downloaded = 0;
+    Sha256 sha;
     for (;;)
     {
         DWORD avail = 0;
@@ -294,12 +326,14 @@ bool DownloadUrlToFile(const std::wstring& url, const std::wstring& destPath,
                 errOut = L"Disk write error during download.";
                 return false;
             }
+            sha.Update(buf.data(), read);
             downloaded += read;
             avail -= read;
             if (onProgress) onProgress(downloaded, totalBytes);
         }
     }
     CloseHandle(f);
+    sha256Out = sha.Hex();
     return true;
 }
 
@@ -307,33 +341,50 @@ bool ExtractZipToDir(const std::wstring& zipPath, const std::wstring& destDir, s
 {
     CreateDirectoryW(destDir.c_str(), nullptr);
     // Prefer built-in tar.exe (fast, native on Windows 10/11); fall back to PowerShell Expand-Archive.
-    std::wstring cmd = L"tar.exe -xf \"" + zipPath + L"\" -C \"" + destDir + L"\"";
-    STARTUPINFOW si{ sizeof(si) };
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-    {
-        WaitForSingleObject(pi.hProcess, 60000);
-        DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        if (code == 0 && FileExists(destDir + L"\\splitdisplay.exe")) return true;
-    }
-    std::wstring ps = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '" + zipPath + L"' -DestinationPath '" + destDir + L"' -Force\"";
-    if (CreateProcessW(nullptr, ps.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-    {
-        WaitForSingleObject(pi.hProcess, 120000);
-        DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        if (code == 0 && FileExists(destDir + L"\\splitdisplay.exe")) return true;
-    }
+    if (RunHidden(L"\"" + SystemDir() + L"\\tar.exe\" -xf \"" + zipPath + L"\" -C \"" + destDir + L"\"", 60000) &&
+        FileExists(destDir + L"\\splitdisplay.exe"))
+        return true;
+    if (RunHidden(L"\"" + PowerShellExe() + L"\" -NoProfile -ExecutionPolicy Bypass -Command \"Expand-Archive -LiteralPath '" + zipPath +
+                      L"' -DestinationPath '" + destDir + L"' -Force\"", 120000) &&
+        FileExists(destDir + L"\\splitdisplay.exe"))
+        return true;
     errOut = L"Could not extract the release archive.";
     return false;
 }
 
-bool LaunchElevatedInstallScript(const std::wstring& stageDir, std::wstring& errOut)
+// Copies this build's files into the staging folder (install or repair from what is on disk).
+int StageLocal(const std::wstring& stageDir)
+{
+    LocalSourcePaths src;
+    if (!FindLocalPayload(src))
+    {
+        Log(L"stage-install: driver files not found next to splitdisplay.exe");
+        return kStageFailed;
+    }
+    std::wstring drvDir = stageDir + L"\\driver";
+    CreateDirectoryW(drvDir.c_str(), nullptr);
+    bool ok = CopyFileW(src.splitdisplayExe.c_str(), (stageDir + L"\\splitdisplay.exe").c_str(), FALSE) &&
+              CopyFileW(src.sdctlExe.c_str(), (stageDir + L"\\sdctl.exe").c_str(), FALSE) &&
+              CopyFileW(src.driverDll.c_str(), (drvDir + L"\\SplitDisplayIdd.dll").c_str(), FALSE) &&
+              CopyFileW(src.driverInf.c_str(), (drvDir + L"\\SplitDisplayIdd.inf").c_str(), FALSE);
+    if (!ok)
+    {
+        Log(L"stage-install: could not copy the program files (%lu)", GetLastError());
+        return kStageFailed;
+    }
+    StampInfDriverVer(drvDir + L"\\SplitDisplayIdd.inf");
+
+    // Always use the latest embedded install/uninstall scripts so upgrades handle running processes cleanly.
+    WriteScriptFile(stageDir + L"\\install.ps1", kEmbeddedInstallPs1);
+    WriteScriptFile(stageDir + L"\\uninstall.ps1", kEmbeddedUninstallPs1);
+    WriteScriptFile(stageDir + L"\\Install.cmd", kEmbeddedInstallCmd);
+    WriteScriptFile(stageDir + L"\\Uninstall.cmd", kEmbeddedUninstallCmd);
+    return kStageOk;
+}
+
+// Starts install.ps1 from the staging folder in a console window of its own and returns: the
+// script stops every running splitdisplay.exe, this one included, before it replaces the files.
+bool StartInstallScript(const std::wstring& stageDir)
 {
     // A package brings its own scripts (always as new as its binaries); the embedded copies only
     // fill in what is missing.
@@ -345,24 +396,130 @@ bool LaunchElevatedInstallScript(const std::wstring& stageDir, std::wstring& err
 
     // The settings window closes once this starts, so a failure must stay on screen. Only scripts
     // that declare the switch get it: an older package's script would reject an unknown parameter.
-    std::wstring params = L"-NoProfile -ExecutionPolicy Bypass -File \"" + script + L"\"";
-    if (ReadUtf8File(script).find("PauseOnError") != std::string::npos) params += L" -PauseOnError";
+    std::wstring cmd = L"\"" + PowerShellExe() + L"\" -NoProfile -ExecutionPolicy Bypass -File \"" + script + L"\"";
+    if (ReadUtf8File(script).find("PauseOnError") != std::string::npos) cmd += L" -PauseOnError";
+    STARTUPINFOW si{ sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW; // this process was started hidden; the script's console is not
+    si.wShowWindow = SW_SHOWNORMAL;
+    PROCESS_INFORMATION pi{};
+    // Started in the system folder, so nothing keeps the staging folder busy: the script deletes it.
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, SystemDir().c_str(), &si, &pi))
+    {
+        Log(L"stage-install: could not start PowerShell (%lu)", GetLastError());
+        return false;
+    }
+    AllowSetForegroundWindow(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// Runs "splitdisplay stage-install <args>" elevated (one UAC prompt) and waits for it to hand over
+// to the install script.
+bool LaunchStager(const std::wstring& args, std::wstring& errOut)
+{
+    std::wstring self = SelfPath();
+    std::wstring params = L"stage-install " + args;
     SHELLEXECUTEINFOW sei{ sizeof(sei) };
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
     sei.lpVerb = L"runas";
-    sei.lpFile = L"powershell.exe";
+    sei.lpFile = self.c_str();
     sei.lpParameters = params.c_str();
-    sei.lpDirectory = stageDir.c_str();
-    sei.nShow = SW_SHOWNORMAL;
+    sei.nShow = SW_HIDE;
     if (!ShellExecuteExW(&sei))
     {
         DWORD err = GetLastError();
         errOut = err == ERROR_CANCELLED ? L"Administrator permission was declined." : (L"Could not start installer (error " + std::to_wstring(err) + L").");
         return false;
     }
-    return true;
+    DWORD code = kStageFailed;
+    if (sei.hProcess)
+    {
+        WaitForSingleObject(sei.hProcess, 5 * 60 * 1000);
+        GetExitCodeProcess(sei.hProcess, &code);
+        CloseHandle(sei.hProcess);
+    }
+    if (code == kStageOk) return true;
+    errOut = code == kStageChecksumMismatch ? L"The downloaded package does not match its checksum. Nothing was installed."
+           : code == kStageExtractFailed    ? L"Could not extract the release archive."
+                                            : L"Could not prepare the installer. See splitdisplay.log (Debug tab, Open folder).";
+    return false;
 }
 
 } // namespace
+
+int StagePackage(const std::wstring& zipPath, const std::wstring& sha256Hex, const std::wstring& stageDir)
+{
+    // Checked on a copy inside the staging folder: the downloaded file itself sits where any
+    // program of the user could still swap it after a check.
+    std::wstring copy = stageDir + L"\\package.zip";
+    if (!CopyFileW(zipPath.c_str(), copy.c_str(), TRUE))
+    {
+        Log(L"stage-install: could not copy %s (%lu)", zipPath.c_str(), GetLastError());
+        return kStageFailed;
+    }
+    std::wstring actual = Sha256OfFile(copy);
+    if (actual.empty() || _wcsicmp(actual.c_str(), sha256Hex.c_str()) != 0)
+    {
+        Log(L"stage-install: checksum mismatch, expected %s, the package has %s", sha256Hex.c_str(), actual.c_str());
+        DeleteFileW(copy.c_str());
+        return kStageChecksumMismatch;
+    }
+    std::wstring err;
+    bool ok = ExtractZipToDir(copy, stageDir, err);
+    DeleteFileW(copy.c_str());
+    if (!ok)
+    {
+        Log(L"stage-install: %s", err.c_str());
+        return kStageExtractFailed;
+    }
+    return kStageOk;
+}
+
+int RunStagedInstall(int argc, wchar_t** argv)
+{
+    std::wstring zip, sha;
+    bool local = false;
+    for (int i = 2; i < argc; i++)
+    {
+        std::wstring a = argv[i];
+        if (a == L"--local") local = true;
+        else if (a == L"--zip" && i + 1 < argc) zip = argv[++i];
+        else if (a == L"--sha256" && i + 1 < argc) sha = argv[++i];
+    }
+    if (local != zip.empty() || (!local && sha.size() != 64))
+    {
+        Log(L"usage: splitdisplay stage-install --local | --zip FILE --sha256 HEX");
+        return kStageFailed;
+    }
+
+    // Everything that is about to run elevated or be installed is put together under Program
+    // Files, where only administrators can write (a new folder there inherits that). The user's
+    // TEMP is writable by every program of the user: a file staged there could be swapped between
+    // the moment it is checked and the moment it is used.
+    std::wstring program = ProgramDir(), root = program + L"\\staging";
+    RemoveTree(root); // left behind by an install that was interrupted
+    std::wstring stage = root + L"\\" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    CreateDirectoryW(program.c_str(), nullptr);
+    CreateDirectoryW(root.c_str(), nullptr);
+    int result = kStageFailed;
+    if (CreateDirectoryW(stage.c_str(), nullptr))
+    {
+        result = local ? StageLocal(stage) : StagePackage(zip, sha, stage);
+        if (result == kStageOk && !StartInstallScript(stage)) result = kStageFailed;
+    }
+    else
+    {
+        Log(L"stage-install: could not create %s (%lu)", stage.c_str(), GetLastError());
+    }
+    if (result != kStageOk)
+    {
+        RemoveTree(stage);
+        RemoveDirectoryW(root.c_str());    // only if empty
+        RemoveDirectoryW(program.c_str()); // only if empty: nothing was installed before
+    }
+    return result;
+}
 
 UpdateInfo CheckForGitHubUpdate()
 {
@@ -423,23 +580,10 @@ UpdateInfo CheckForGitHubUpdate()
     swprintf_s(vbuf, L"%d.%d.%d", maj, min, pat);
     info.version = vbuf;
 
-    size_t pos = 0;
-    while (pos < body.size())
-    {
-        size_t next = 0;
-        std::string url = ExtractJsonString(body, "browser_download_url", pos, &next);
-        if (url.empty() || next <= pos) break;
-        pos = next;
-        std::wstring wurl = Utf8ToWide(url);
-        // A release also carries a symbols zip (PDBs for reading crash dumps): never install that one.
-        std::wstring lower = wurl;
-        for (auto& ch : lower) ch = (wchar_t)towlower(ch);
-        bool symbols = lower.find(L"symbols") != std::wstring::npos;
-        if (wurl.size() > 4 && _wcsicmp(wurl.c_str() + wurl.size() - 4, L".zip") == 0 && !symbols && info.zipUrl.empty())
-            info.zipUrl = wurl;
-        else if (wurl.size() > 4 && _wcsicmp(wurl.c_str() + wurl.size() - 4, L".exe") == 0 && info.setupUrl.empty())
-            info.setupUrl = wurl;
-    }
+    ReleaseAssets assets = PickReleaseAssets(body);
+    info.zipUrl = Utf8ToWide(assets.zipUrl);
+    info.zipSha256 = Utf8ToWide(assets.zipSha256);
+    info.setupUrl = Utf8ToWide(assets.setupUrl);
 
     std::tuple<int, int, int> localVer{ SD_VER_MAJOR, SD_VER_MINOR, SD_VER_PATCH };
     std::tuple<int, int, int> remoteVer{ maj, min, pat };
@@ -482,28 +626,8 @@ bool RunLocalInstall(const std::function<void(const std::wstring&)>& onStatus, s
         return RunGitHubUpgrade(rel, onStatus, errOut);
     }
 
-    if (onStatus) onStatus(L"Staging installer files...");
-    wchar_t tmp[MAX_PATH] = {};
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring stage = std::wstring(tmp) + L"SplitDisplay-Install-" + std::to_wstring(GetTickCount64());
-    std::wstring drvDir = stage + L"\\driver";
-    CreateDirectoryW(stage.c_str(), nullptr);
-    CreateDirectoryW(drvDir.c_str(), nullptr);
-
-    CopyFileW(src.splitdisplayExe.c_str(), (stage + L"\\splitdisplay.exe").c_str(), FALSE);
-    CopyFileW(src.sdctlExe.c_str(), (stage + L"\\sdctl.exe").c_str(), FALSE);
-    CopyFileW(src.driverDll.c_str(), (drvDir + L"\\SplitDisplayIdd.dll").c_str(), FALSE);
-    CopyFileW(src.driverInf.c_str(), (drvDir + L"\\SplitDisplayIdd.inf").c_str(), FALSE);
-    StampInfDriverVer(drvDir + L"\\SplitDisplayIdd.inf");
-
-    // Always use the latest embedded install/uninstall scripts so upgrades handle running processes cleanly.
-    WriteScriptFile(stage + L"\\install.ps1", kEmbeddedInstallPs1);
-    WriteScriptFile(stage + L"\\uninstall.ps1", kEmbeddedUninstallPs1);
-    WriteScriptFile(stage + L"\\Install.cmd", kEmbeddedInstallCmd);
-    WriteScriptFile(stage + L"\\Uninstall.cmd", kEmbeddedUninstallCmd);
-
     if (onStatus) onStatus(L"Starting administrator installer...");
-    return LaunchElevatedInstallScript(stage, errOut);
+    return LaunchStager(L"--local", errOut);
 }
 
 bool RunGitHubUpgrade(const UpdateInfo& info, const std::function<void(const std::wstring&)>& onStatus, std::wstring& errOut)
@@ -518,9 +642,19 @@ bool RunGitHubUpgrade(const UpdateInfo& info, const std::function<void(const std
     std::wstring workDir = std::wstring(tmp) + L"SplitDisplay-Update-" + info.version + L"-" + std::to_wstring(GetTickCount64());
     CreateDirectoryW(workDir.c_str(), nullptr);
     std::wstring zipPath = workDir + L"\\release.zip";
-    std::wstring pkgDir = workDir + L"\\pkg";
+    // The download is only handed over; whatever the outcome it is not needed afterwards.
+    struct Cleanup
+    {
+        const std::wstring &file, &dir;
+        ~Cleanup()
+        {
+            DeleteFileW(file.c_str());
+            RemoveDirectoryW(dir.c_str());
+        }
+    } cleanup{ zipPath, workDir };
 
     if (onStatus) onStatus(L"Downloading SplitDisplay " + info.tag + L"...");
+    std::wstring sha;
     bool dlOk = DownloadUrlToFile(info.zipUrl, zipPath, [&](uint64_t done, uint64_t total) {
         if (!onStatus) return;
         wchar_t msg[128];
@@ -529,13 +663,23 @@ bool RunGitHubUpgrade(const UpdateInfo& info, const std::function<void(const std
         else
             swprintf_s(msg, L"Downloading %s... %llu KB", info.tag.c_str(), done / 1024);
         onStatus(msg);
-    }, errOut);
+    }, sha, errOut);
     if (!dlOk) return false;
-
-    if (onStatus) onStatus(L"Extracting " + info.tag + L"...");
-    if (!ExtractZipToDir(zipPath, pkgDir, errOut)) return false;
-
+    if (sha.size() != 64)
+    {
+        errOut = L"Could not compute the checksum of the download.";
+        return false;
+    }
+    // GitHub publishes the SHA-256 of every release file. A release without one (it has listed
+    // them since 2025) is still installed: the checksum of what was received is carried through
+    // to the elevated installer either way, so the file cannot be swapped on the way there.
+    if (!info.zipSha256.empty() && _wcsicmp(info.zipSha256.c_str(), sha.c_str()) != 0)
+    {
+        Log(L"update: checksum mismatch, GitHub lists %s, the download has %s", info.zipSha256.c_str(), sha.c_str());
+        errOut = L"The download does not match the checksum GitHub lists for " + info.tag + L". Nothing was installed.";
+        return false;
+    }
 
     if (onStatus) onStatus(L"Starting administrator upgrade to " + info.tag + L"...");
-    return LaunchElevatedInstallScript(pkgDir, errOut);
+    return LaunchStager(L"--zip \"" + zipPath + L"\" --sha256 " + sha, errOut);
 }

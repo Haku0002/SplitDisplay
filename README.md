@@ -92,10 +92,11 @@ There SplitDisplay switches to **window mode** automatically:
   the DWM does not composite it once more. Each split monitor frame is presented as soon as the driver signals it,
   and by default without waiting for the panel's vblank (tearing allowed): measured at 100 Hz, content reaches the
   panel in about 1 ms instead of one refresh, and the cursor in about 2 ms instead of 10. Fast motion can show tear
-  lines; *Prevent tearing* in the settings window trades that for one frame of latency.
+  lines; *Prevent tearing* on the Advanced tab of the settings window trades that for one frame of latency.
 - The mouse cursor is drawn by the compositor (the driver takes it over from Windows), including inverting cursors
-  such as the text beam. *Compatibility mode* in the settings window turns all of this off and behaves like 0.4.3
-  (Windows draws the cursor into the frames, whole frames are copied, presents wait for vblank).
+  such as the text beam. A cursor move on its own is shown at most 500 times a second by default; *Cursor updates*
+  on the Advanced tab changes that. *Compatibility mode* on the same tab turns all of this off and behaves like
+  0.4.3 (Windows draws the cursor into the frames, whole frames are copied, presents wait for vblank).
 - A guard keeps the cursor off the parked panel (a low-level mouse hook plus a position check) and moves application
   windows that end up there back to the panel's first split monitor.
 - While Windows shows another desktop, the split is undone and every display is handed back whole; it returns a
@@ -110,8 +111,9 @@ Window mode is experimental. Because Windows scans the window out like a fullscr
 apply to it: with NVIDIA App's RTX Dynamic Vibrance (or RTX HDR) on, the split monitors look washed out and
 oversaturated. Turn the filter off for `splitdisplay.exe` in NVIDIA App (Graphics > Program settings).
 
-To choose the mode yourself, set `mode=exclusive` or `mode=window` in the `[SplitDisplay]` section of
-`%ProgramData%\SplitDisplay\config.ini` (default `auto`). The log says which mode each session uses.
+To choose the mode yourself, use *Display method* on the Advanced tab of the settings window (`mode=exclusive` or
+`mode=window` in the `[SplitDisplay]` section of `%ProgramData%\SplitDisplay\config.ini`, default `auto`). The log
+says which mode each session uses.
 
 ## Download
 
@@ -155,17 +157,19 @@ key safe, or delete it from `CurrentUser\My` once the driver is installed.
 
 ## Usage
 
-Start `splitdisplay.exe` without arguments (the installer opens it for you) to get the settings window:
+Start `splitdisplay.exe` without arguments (the installer opens it for you) to get the settings window. It has four
+tabs (`Ctrl+Tab` goes through them); splitting a display needs only the first. Resting the mouse on an option shows
+what it does.
 
-- **Status**: driver, display and split state.
+**Displays** tab:
+
+- **Status**: driver, display and split state. While the driver is missing, *Install now* is offered next to it.
 - **Displays**: a map of all connected displays at their desktop positions (name, resolution, connector). Click a
   display to edit its layout; *Split this display* / *Don't split this display* adds it to or removes it from the
   split. Displays that are not split are left where they are.
-- **Prevent tearing** and **Compatibility mode** (see [window mode](#window-mode-windows-home-and-pro-experimental));
-  changing either restarts a running split.
-- **Start / Stop split** and **Start automatically when I sign in**. Closing the window leaves a tray icon with the
-  split state, start/stop and *Exit*; the window follows the Windows light/dark theme. Per-region display scaling
-  set in Windows Settings is remembered, and the *Refresh rate* box switches the whole display like Settings does.
+- **Start / Stop split**.
+- **Refresh rate** switches the whole display like Windows Settings does. Per-region display scaling set in Windows
+  Settings is remembered.
 - **Main display**: which split monitor of the picked display is the Windows primary display (taskbar clock,
   notifications, sign-in prompts). *Chosen by Windows* leaves it alone. Making a split monitor the primary one in
   Windows Settings works too and is remembered.
@@ -178,6 +182,22 @@ Start `splitdisplay.exe` without arguments (the installer opens it for you) to g
     position, or select it and use the arrow keys (Shift for single pixels).
   - *Undo this cut* merges a region back with its siblings. Limits: 8 regions, 320 px minimum per side.
 
+**General** tab: *Start splitting automatically when I sign in*, *Check update* (it becomes *Upgrade* when a newer
+release is out), *Install now* / *Reinstall* and *Uninstall*.
+
+**Advanced** tab (changing a setting here restarts a running split):
+
+- **Display method**: automatic, exclusive mode or [window mode](#window-mode-windows-home-and-pro-experimental).
+- **Prevent tearing** and **Compatibility mode**, for window mode.
+- **Cursor updates**, for window mode: how often a cursor move on its own is put on the display. Every mouse report,
+  or up to 1000, 500 (the default) or 250 times a second.
+
+**Debug** tab: the folder with the logs and `config.ini`, *Log frame statistics every 10 seconds*, *Split for 30
+seconds* (a test run that restores the displays by itself) and *Restore displays*.
+
+Closing the window leaves a tray icon with the split state, start/stop and *Exit*; the window follows the Windows
+light/dark theme.
+
 The Windows desktop arrangement mirrors the layout, so the cursor moves between the monitors exactly as they sit on
 the panel.
 
@@ -189,7 +209,7 @@ the panel.
 | `splitdisplay stop` | stop a running instance (it restores the panel) |
 | `splitdisplay --panel "<name>" configure` | split only the named display |
 | `splitdisplay autodetect` | select a display automatically if none is selected |
-| `splitdisplay autostart on\|off` | create/enable or disable the logon task |
+| `splitdisplay autostart on\|off\|keep` | create the logon task with starting at sign-in on or off; `keep` leaves that as it is (on for a first install) |
 | `splitdisplay revert` | restore the panel and unplug the virtual monitors |
 | `Ctrl+Alt+Shift+F12` | emergency exit while running |
 | `sdctl status` | driver, virtual monitor and frame state |
@@ -203,6 +223,10 @@ split monitor that is the Windows primary display, `0` to leave that to Windows)
 taller-than-wide display (or the only display) is picked automatically. A layout is a cut tree in panel pixels, `L` for one monitor, `R(size:node,...)` for rows and
 `C(size:node,...)` for columns. For example, `R(1440:L,1440:C(1280:L,1280:L))` is a full-width top half and a bottom
 half split into two. When the panel resolution differs, sizes are applied proportionally.
+
+The `[SplitDisplay]` section holds what the Advanced and Debug tabs set: `mode` (`auto`, `exclusive` or `window`),
+`tearing` (`0` prevents tearing), `compat` (`1` is compatibility mode), `cursor_rate` (presents a second that carry
+only a cursor move; `0` for no limit, default `500`) and `stats` (`1` writes frame statistics to the log).
 
 A display selected by name only is split if exactly one connected monitor matches; it is then remembered by device
 path. A foldable panel connected over DP appears as two different monitors and is left alone.

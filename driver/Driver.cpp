@@ -516,17 +516,17 @@ void FrameRing::Publish(ID3D11Texture2D* Source, IDDCX_SWAPCHAIN SwapChain, cons
     // cursor the OS otherwise draws into the frames is not covered by the dirty rects, and copying
     // only them left every cursor image behind (0.4.0 - 0.4.2). With the cursor out of the frames,
     // a single all-zero dirty rect really means "no image update" and the frame is dropped.
-    std::vector<RECT> frameDirty;
+    std::vector<RECT>& frameDirty = m_FrameDirty;
+    frameDirty.clear();
     bool full = true;
     if (Partial && !Meta.HwProtectedSurface && Meta.MoveRegionCount == 0 && Meta.DirtyRectCount > 0 && Meta.DirtyRectCount <= 4096)
     {
         RECT stackRects[64];
-        std::vector<RECT> heapRects;
         RECT* rects = stackRects;
         if (Meta.DirtyRectCount > ARRAYSIZE(stackRects))
         {
-            heapRects.resize(Meta.DirtyRectCount);
-            rects = heapRects.data();
+            if (m_RectFetch.size() < Meta.DirtyRectCount) m_RectFetch.resize(Meta.DirtyRectCount);
+            rects = m_RectFetch.data();
         }
         IDARG_IN_GETDIRTYRECTS in = { Meta.DirtyRectCount, rects };
         IDARG_OUT_GETDIRTYRECTS out = {};

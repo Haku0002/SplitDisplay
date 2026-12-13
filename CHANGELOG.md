@@ -2,6 +2,46 @@
 
 Releases 0.4.1 - 0.5.0 were short-lived fix-up builds and have been withdrawn; their entries are kept below.
 
+## 0.6.0
+
+The settings window is organised in tabs, and the findings of a code review are fixed. Checked on hardware in
+window mode (one half of the foldable panel over DisplayPort, 2560x1440 at 75 Hz, split into two columns, the PC
+in normal use). Latency is unchanged from 0.5.2 there: content reaches the panel in 2.7 - 3.1 ms (median; 0.5.2:
+2.6 - 2.9 ms), a single cursor move in 3.4 ms (0.5.2: 4.1 ms).
+
+- Settings window: four tabs, so that splitting a display needs only the first one. *Displays* has the status,
+  the display map, start / stop, refresh rate, main display and the layout editor. *General* has starting at
+  sign-in, updates, install and uninstall. *Advanced* has the display method (automatic, exclusive or window
+  mode; this used to be `mode=` in config.ini only), *Prevent tearing*, *Compatibility mode* and the new *Cursor
+  updates*. *Debug* has the log folder, `config.ini`, frame statistics in the log (`stats=1`), a 30-second test
+  split and *Restore displays*. `Ctrl+Tab` goes through the tabs. What an option does is a tooltip on it.
+- Window mode: the low-level mouse hook that keeps the cursor off the parked panel has a thread of its own. It
+  shared one with the twice-a-second pass over every window and the display queries, and Windows holds each mouse
+  event back until the hook's thread answers. On the test machine the time from a mouse report to the cursor
+  moving came out the same before and after (median 0.36 ms, occasional reports 2 - 6 ms in both).
+- Window mode: presents that only move the cursor are limited, to 500 a second by default (*Cursor updates* on
+  the Advanced tab, `cursor_rate=` in config.ini; `0` is no limit, as before). Each one copies the whole panel
+  image, and Windows reports cursor moves at the mouse's polling rate (1000 a second and more). Frames from the
+  split monitors are never held back; a cursor move on its own is shown at most one interval (2 ms at the
+  default) later. Measured while the mouse moves, without the limit and with the default:
+
+  | mouse reports a second | presents a second | compositor GPU | compositor CPU (of one core) |
+  |---|---|---|---|
+  | 1000 | 1082 -> 459 | 5.6 % -> 3.7 % | 34 % -> 21 % |
+  | about 1800 | 1789 -> 457 | 6.6 % -> 3.8 % | 85 % -> 31 % |
+- Settings window: closed to the tray, it no longer polls. It used to read the configuration and query the
+  displays every second and enumerate all displays every five seconds; now it wakes for display changes, when
+  the tray icon is touched, and for the update check every six hours. Measured with the window hidden: 5.8
+  million CPU cycles per second before, 0.02 after.
+- In-app install and update: the files are put together under `%ProgramFiles%\SplitDisplay\staging`, which only
+  administrators can write to, by an elevated `splitdisplay stage-install`. They used to be unpacked in the
+  user's TEMP folder and run elevated from there, where another program of the user could swap them before the
+  administrator prompt was answered. A downloaded package must match the SHA-256 GitHub lists for it, and is
+  checked again on the copy in the staging folder. `install.ps1` and `SplitDisplaySetup.exe` use the same
+  folder for their work files and remove it when they are done.
+- Installing over an existing installation keeps the choice made for *Start splitting automatically when I sign
+  in* (`splitdisplay autostart keep`); it used to turn it back on.
+
 ## 0.5.2
 
 Choosing which split monitor is the Windows primary display (issue #2).

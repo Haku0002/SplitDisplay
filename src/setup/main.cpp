@@ -1,5 +1,6 @@
 // Standalone single-file graphical installer for SplitDisplay.
-// Embeds the release zip as RCDATA resource 101, extracts it to %TEMP%, and runs install.ps1.
+// Embeds the release zip as RCDATA resource 101, extracts it to a staging folder under
+// %ProgramFiles%\SplitDisplay, and runs install.ps1 from there.
 #include <Windows.h>
 #include <CommCtrl.h>
 #include <dwmapi.h>
@@ -102,13 +103,21 @@ bool ExtractEmbeddedZip(const std::wstring& zipPath, std::wstring& errOut)
 void RunInstallerThread()
 {
     auto postStatus = [](const wchar_t* s) { PostMessageW(g.wnd, WM_APP_STATUS, 0, (LPARAM)_wcsdup(s)); };
-    wchar_t tmp[MAX_PATH] = {};
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring work = std::wstring(tmp) + L"SplitDisplay-Setup-" + std::to_wstring(GetTickCount64());
-    CreateDirectoryW(work.c_str(), nullptr);
-    std::wstring zipPath = work + L"\\pkg.zip";
-    std::wstring pkgDir = work + L"\\pkg";
+    // Setup runs elevated. What it is about to run and install is unpacked under Program Files,
+    // where only administrators can write (new folders there inherit that), not in the user's
+    // TEMP, where any program of the user could swap a file after it was unpacked. install.ps1
+    // removes the folder again when it is done. Programs are started by full path for the same
+    // reason: the search path begins with the folder this exe was downloaded to.
+    wchar_t buf[MAX_PATH] = {};
+    ExpandEnvironmentStringsW(L"%ProgramFiles%\\SplitDisplay", buf, MAX_PATH);
+    std::wstring program = buf, staging = program + L"\\staging";
+    std::wstring pkgDir = staging + L"\\setup-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    CreateDirectoryW(program.c_str(), nullptr);
+    CreateDirectoryW(staging.c_str(), nullptr);
     CreateDirectoryW(pkgDir.c_str(), nullptr);
+    std::wstring zipPath = pkgDir + L"\\pkg.zip";
+    GetSystemDirectoryW(buf, MAX_PATH);
+    std::wstring system = buf;
 
     postStatus(L"Extracting installation package...");
     std::wstring err;
@@ -119,7 +128,7 @@ void RunInstallerThread()
         return;
     }
 
-    std::wstring tarCmd = L"tar.exe -xf \"" + zipPath + L"\" -C \"" + pkgDir + L"\"";
+    std::wstring tarCmd = L"\"" + system + L"\\tar.exe\" -xf \"" + zipPath + L"\" -C \"" + pkgDir + L"\"";
     STARTUPINFOW si{ sizeof(si) };
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(nullptr, tarCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
@@ -130,8 +139,9 @@ void RunInstallerThread()
     }
 
     postStatus(L"Signing and installing virtual display driver...");
-    std::wstring psCmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + pkgDir + L"\\install.ps1\"";
-    if (!CreateProcessW(nullptr, psCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, pkgDir.c_str(), &si, &pi))
+    std::wstring psCmd = L"\"" + system + L"\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -ExecutionPolicy Bypass -File \"" + pkgDir + L"\\install.ps1\"";
+    // Not started inside the staging folder: the script deletes it.
+    if (!CreateProcessW(nullptr, psCmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, system.c_str(), &si, &pi))
     {
         g.error = L"Could not start PowerShell installer.";
         PostMessageW(g.wnd, WM_APP_DONE, 1, 0);

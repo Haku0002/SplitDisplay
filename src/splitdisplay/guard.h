@@ -34,9 +34,12 @@ struct ParkedPanel
     RECT rect{};           // where the panel is on the desktop now (refreshed by the guard)
 };
 
-// Owns the guard thread. The low-level mouse hook runs on that thread and reaches the
-// state through a file-static pointer to the one active guard, so no locking is needed:
-// every reader and writer of the rects is the guard thread itself.
+// Owns two threads. The hook thread installs the low-level mouse hook and does nothing that can
+// take time: Windows runs the hook on the thread that installed it, for every mouse event of the
+// session, and holds the event back until the hook returns. The sweep thread does the periodic
+// work (locating the panels, looking through every top-level window) and hands the hook thread
+// the rects it needs under a lock that is only ever held to copy or swap a few rects.
+// The hook reaches the guard through a file-static pointer to the one active guard.
 class WindowGuard
 {
 public:
@@ -45,17 +48,27 @@ public:
     ~WindowGuard() { Stop(); }
 
 private:
-    void Run();
+    struct CursorRects
+    {
+        std::vector<RECT> parked; // where the cursor must not be
+        std::vector<RECT> open;   // every monitor the cursor may use
+    };
+
+    void HookLoop();
+    void SweepLoop();
     void RefreshRects(bool homes);
     const ParkedPanel* ParkedAt(POINT pt) const;
-    POINT NearestOpenPoint(POINT pt) const;
+    bool KeepOff(POINT pt, POINT& to);
     static LRESULT CALLBACK MouseProc(int code, WPARAM wp, LPARAM lp);
     static BOOL CALLBACK SweepWindow(HWND hwnd, LPARAM self);
 
-    std::thread m_Thread;
+    std::thread m_HookThread;
+    std::thread m_SweepThread;
     std::atomic_bool m_Quit = false;
+    SRWLOCK m_RectsLock = SRWLOCK_INIT;
+    CursorRects m_Rects;              // guarded by m_RectsLock: written by the sweep thread, read by the hook thread
+    // Sweep thread only:
     std::vector<ParkedPanel> m_Parked;
-    std::vector<RECT> m_OpenMonitors; // every monitor the cursor may use
     std::set<HWND> m_Remaximize;      // restored on a parked panel, to maximize again once moved
     std::map<HWND, int> m_MoveTries;  // windows the guard tried to move off a parked panel
 };

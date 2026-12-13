@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 # Single source of truth for the version: the generated manifest, the VERSIONINFO resource,
 # the settings window and scripts/make-release.ps1 all read it from here.
-project(SplitDisplay VERSION 0.5.2 LANGUAGES CXX)
+project(SplitDisplay VERSION 0.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,9 +47,9 @@ configure_file("${CMAKE_BINARY_DIR}/generated/embedded_scripts.h.tmp" "${CMAKE_B
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     release/install.ps1 release/uninstall.ps1 release/Install.cmd release/Uninstall.cmd)
 
-add_library(sdcommon STATIC src/common/panel.cpp src/common/log.cpp src/common/shm.cpp src/common/layout.cpp)
+add_library(sdcommon STATIC src/common/panel.cpp src/common/log.cpp src/common/shm.cpp src/common/layout.cpp src/common/sha256.cpp)
 target_include_directories(sdcommon PUBLIC src/common)
-target_link_libraries(sdcommon PUBLIC windowsapp d3d11 dxgi ntdll ole32)
+target_link_libraries(sdcommon PUBLIC windowsapp d3d11 dxgi ntdll ole32 bcrypt)
 
 # ---- IDD driver (UMDF 2 / IddCx), built against the WDK NuGet package in third_party/wdk ----
 set(WDK_ROOT ${CMAKE_SOURCE_DIR}/third_party/wdk/c)
@@ -75,7 +75,8 @@ target_link_libraries(sdctl PRIVATE sdcommon setupapi newdev)
 configure_file(src/splitdisplay/splitdisplay.manifest.in ${CMAKE_BINARY_DIR}/generated/splitdisplay.manifest @ONLY)
 
 add_executable(splitdisplay
-    src/splitdisplay/main.cpp src/splitdisplay/topology.cpp src/splitdisplay/gui.cpp src/splitdisplay/autostart.cpp
+    src/splitdisplay/main.cpp src/splitdisplay/session.cpp src/splitdisplay/composite.cpp src/splitdisplay/composite_window.cpp
+    src/splitdisplay/revert.cpp src/splitdisplay/topology.cpp src/splitdisplay/gui.cpp src/splitdisplay/autostart.cpp
     src/splitdisplay/guard.cpp src/splitdisplay/frames.cpp src/splitdisplay/updater.cpp src/splitdisplay/cursor.cpp
     src/splitdisplay/splitdisplay.rc ${CMAKE_BINARY_DIR}/generated/splitdisplay.manifest)
 target_include_directories(splitdisplay PRIVATE ${CMAKE_BINARY_DIR}/generated)
@@ -109,3 +110,10 @@ add_test(NAME ring_test COMMAND ring_test)
 add_executable(placement_test tests/placement_test.cpp)
 target_include_directories(placement_test PRIVATE src/common)
 add_test(NAME placement_test COMMAND placement_test)
+
+add_executable(update_test tests/update_test.cpp src/splitdisplay/updater.cpp)
+target_include_directories(update_test PRIVATE src/splitdisplay ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(update_test PRIVATE sdcommon shell32 winhttp version)
+target_compile_definitions(update_test PRIVATE SPLITDISPLAY_VERSION="${PROJECT_VERSION}"
+    SD_VER_MAJOR=${PROJECT_VERSION_MAJOR} SD_VER_MINOR=${PROJECT_VERSION_MINOR} SD_VER_PATCH=${PROJECT_VERSION_PATCH})
+add_test(NAME update_test COMMAND update_test)

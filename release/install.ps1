@@ -5,7 +5,8 @@
 #    Nothing signed by anyone else is trusted,nobody can sign anything else with it afterwards,
 #    and Windows UAC / Defender sees the installed binaries as validly signed.
 # 2. Installs the virtual monitor driver.
-# 3. Copies SplitDisplay to Program Files, picks the display to split and registers a logon task.
+# 3. Copies SplitDisplay to Program Files, picks the display to split and registers a logon task
+#    (starting at sign-in stays off if it was turned off in the settings window).
 #    Optional: -Panel "<monitor name>" to choose the display without asking.
 #    Optional: -NoOpenGui to skip opening the settings window at the end.
 #    Optional: -PauseOnError to keep the window open on failure (in-app install / upgrade).
@@ -21,6 +22,12 @@ $here = $PSScriptRoot
 $dest = Join-Path $env:ProgramFiles 'SplitDisplay'
 $data = Join-Path $env:ProgramData 'SplitDisplay'
 $subject = 'CN=SplitDisplay Local Driver Signing'
+# Work folders live under Program Files, where only administrators can write. The user's TEMP is
+# writable by every program of the user, so files that are about to be signed, trusted and
+# installed could be swapped there. The in-app installer and SplitDisplaySetup.exe run this script
+# from a folder in here too ($staged); it is removed at the end.
+$staging = Join-Path $dest 'staging'
+$staged = $here.StartsWith($staging + '\', [StringComparison]::OrdinalIgnoreCase)
 
 # Strip Mark-of-the-Web (Zone.Identifier) from downloaded/extracted files so SmartScreen and UAC
 # do not flag installed binaries.
@@ -80,8 +87,8 @@ $driverInstalled = $false
 try {
 
 Step 'Signing driver and executables with a one-time local certificate'
-$pkg = Join-Path $env:TEMP ("SplitDisplayDriver-" + [guid]::NewGuid())
-New-Item -ItemType Directory $pkg | Out-Null
+$pkg = Join-Path $staging ("sign-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Force $pkg | Out-Null
 $binStage = Join-Path $pkg "bin"
 New-Item -ItemType Directory $binStage | Out-Null
 Copy-Item (Join-Path $here 'driver\SplitDisplayIdd.dll'), (Join-Path $here 'driver\SplitDisplayIdd.inf') $pkg
@@ -186,7 +193,7 @@ if ($Panel) {
     $r = Start-Process $exe -ArgumentList 'autodetect' -Wait -PassThru
     if ($r.ExitCode -eq 2) { Write-Host 'Several displays found: pick the one to split in the settings window.' -ForegroundColor Yellow }
 }
-$r = Start-Process $exe -ArgumentList 'autostart', 'on' -Wait -PassThru
+$r = Start-Process $exe -ArgumentList 'autostart', 'keep' -Wait -PassThru
 if ($r.ExitCode) { throw 'creating the logon task failed' }
 
 }
@@ -206,6 +213,12 @@ catch {
 }
 finally {
     if ($pkg) { Remove-Item -Recurse -Force $pkg -ErrorAction SilentlyContinue }
+    if ($staged) { Remove-Item -Recurse -Force $here -ErrorAction SilentlyContinue }
+    # Empty now unless something could not be deleted; an empty program folder is what a first
+    # install leaves behind when it fails.
+    foreach ($dir in $staging, $dest) {
+        if ((Test-Path $dir) -and -not (Get-ChildItem $dir -Force)) { Remove-Item $dir -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 Step 'Starting'
@@ -214,9 +227,12 @@ if (-not $NoOpenGui) {
     # Launch through explorer.exe so the settings window opens under the normal interactive user token.
     Start-Process explorer.exe -ArgumentList "`"$exe`""
 }
+# The logon task's trigger carries the sign-in choice, which an upgrade keeps.
+$atSignIn = (Get-ScheduledTask -TaskName 'SplitDisplay').Triggers[0].Enabled
+$startNote = if ($atSignIn) { 'starts automatically after you sign in' } else { 'is not started at sign-in (General tab of the settings window)' }
 Write-Host @"
 
-Done. SplitDisplay is installed and starts automatically after you sign in.
+Done. SplitDisplay is installed and $startNote.
   Settings and layout:  "$dest\splitdisplay.exe"
   Emergency exit:       Ctrl+Alt+Shift+F12
   Uninstall:            "$dest\Uninstall.cmd"

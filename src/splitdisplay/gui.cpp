@@ -1,8 +1,13 @@
 // Settings window, shown when splitdisplay.exe is started without arguments.
 //
-// Left: status, the display to split, start/stop, autostart.
-// Right: the layout editor. Edits go to a draft shown in the preview; "Apply layout" saves it and
-// restarts a running split.
+// Four tabs under the title:
+//   Displays  status, the displays to split, start/stop, and the layout editor. Edits go to a
+//             draft shown in the preview; "Apply layout" saves it and restarts a running split.
+//   General   start at sign-in, updates, install / uninstall.
+//   Advanced  the display method and the window-mode options of config.ini.
+//   Debug     logs, frame statistics, a timed test split, restoring the displays.
+// The line at the bottom (install / update progress and notices) is on every tab. What an option
+// does is a tooltip (kTips), not text in the window.
 
 #include <Windows.h>
 #include <CommCtrl.h>
@@ -25,6 +30,7 @@
 #include "log.h"
 #include "names.h"
 #include "panel.h"
+#include "session.h"
 #include "shm.h"
 #include "topology.h"
 #include "updater.h"
@@ -39,8 +45,18 @@ enum : int
 {
     IDC_TITLE = 100,
     IDC_VERSION,
+    // tab strip: the four buttons are consecutive, in the order of enum Tab
+    IDC_TAB_DISPLAYS,
+    IDC_TAB_GENERAL,
+    IDC_TAB_ADVANCED,
+    IDC_TAB_DEBUG,
+    IDC_TAB_LINE,
+    IDC_FOOT_LINE,
+    IDC_UPDATE_INFO,
+    // Displays tab
     IDC_DRIVER_L,
     IDC_DRIVER,
+    IDC_INSTALL_NOW,
     IDC_DISPLAY_L,
     IDC_DISPLAY,
     IDC_SPLIT_L,
@@ -51,18 +67,12 @@ enum : int
     IDC_PICK,
     IDC_START,
     IDC_STOP,
-    IDC_AUTOSTART,
-    IDC_AUTOSTART_L,
-    IDC_NO_TEARING,
-    IDC_COMPAT,
-    IDC_LOGS,
-    IDC_INSTALL,
-    IDC_UPDATE,
-    IDC_UNINSTALL,
-    IDC_UPDATE_INFO,
+    IDC_REFRESH_L,
+    IDC_REFRESH,
+    IDC_PRIMARY_L,
+    IDC_PRIMARY,
     IDC_HINT,
-    IDC_LINK,
-    // layout editor
+    // Displays tab: layout editor
     IDC_LAYOUT_L,
     IDC_PRESET,
     IDC_CANVAS,
@@ -79,10 +89,35 @@ enum : int
     IDC_LAYOUT_STATE,
     IDC_LAYOUT_APPLY,
     IDC_LAYOUT_DISCARD,
-    IDC_REFRESH_L,
-    IDC_REFRESH,
-    IDC_PRIMARY_L,
-    IDC_PRIMARY,
+    // General tab
+    IDC_STARTUP_L,
+    IDC_AUTOSTART,
+    IDC_AUTOSTART_L,
+    IDC_UPDATES_L,
+    IDC_UPDATE,
+    IDC_SETUP_L,
+    IDC_INSTALL,
+    IDC_UNINSTALL,
+    IDC_ABOUT_L,
+    IDC_LINK,
+    // Advanced tab
+    IDC_MODE_L,
+    IDC_MODE,
+    IDC_WINDOW_L,
+    IDC_NO_TEARING,
+    IDC_COMPAT,
+    IDC_CURSOR_L,
+    IDC_CURSOR_RATE,
+    // Debug tab
+    IDC_FILES_L,
+    IDC_FILES_PATH,
+    IDC_LOGS,
+    IDC_CONFIG,
+    IDC_STATS,
+    IDC_TEST_L,
+    IDC_TEST,
+    IDC_REVERT_L,
+    IDC_REVERT,
 };
 
 constexpr UINT WM_APP_BUSY_DONE = WM_APP + 1;
@@ -95,9 +130,14 @@ constexpr int IDM_TRAY_START = 4002;
 constexpr int IDM_TRAY_STOP = 4003;
 constexpr int IDM_TRAY_UPGRADE = 4004;
 constexpr int IDM_TRAY_EXIT = 4005;
-constexpr UINT_PTR kTimer = 1;
+constexpr UINT_PTR kTimer = 1;       // status refresh, once a second while the window is on screen
+constexpr UINT_PTR kUpdateTimer = 2; // GitHub release check, every 6 hours
 constexpr wchar_t kCanvasClass[] = L"SplitDisplayLayoutCanvas";
 constexpr wchar_t kMapClass[] = L"SplitDisplayMonitorMap";
+
+// The tabs, in the order of their buttons. kEveryTab: a control shown on all of them.
+enum Tab : int { kTabDisplays, kTabGeneral, kTabAdvanced, kTabDebug, kTabCount };
+constexpr int kEveryTab = -1;
 
 // One display on the monitor map, at its Windows desktop position.
 struct MapItem
@@ -111,6 +151,7 @@ struct MapItem
 struct Ui
 {
     HWND wnd = nullptr;
+    HWND tips = nullptr; // the tooltip control
     HFONT font = nullptr, bold = nullptr, title = nullptr, smallFont = nullptr, linkFont = nullptr;
     UINT dpi = 96;
     bool busy = false;
@@ -133,9 +174,13 @@ struct Ui
     std::wstring progressText;
     std::wstring installError;
     int tick = 0;              // status timer ticks; the (expensive) map is rebuilt every 5th
+    ULONGLONG statusTick = 0;  // GetTickCount64 of the last status refresh
     std::wstring trayTip;
     std::vector<PanelConfig> panels;  // config snapshot for painting; refreshed by UpdateStatus
     std::vector<int> pickRatesMilli;  // refresh rates offered for the picked display
+    int tab = kTabDisplays;
+    std::vector<int> modes;       // display methods listed on the Advanced tab (enum Mode)
+    std::vector<int> cursorRates; // cursor rates listed there
 
     // layout editor
     int panelW = 2560, panelH = 2880;
@@ -159,60 +204,125 @@ struct Item
     const wchar_t* text;
     DWORD style;
     int x, y, w, h; // 96-DPI units
-    int font;       // 0 normal, 1 bold, 2 title, 3 small
+    int font;       // 0 normal, 1 bold, 2 title, 3 small, 4 link
+    int tab;        // enum Tab, or kEveryTab
 };
 
 const Item kItems[] = {
-    { IDC_TITLE, WC_STATIC, L"SplitDisplay", SS_LEFT, 16, 12, 250, 28, 2 },
-    { IDC_VERSION, WC_STATIC, L"", SS_RIGHT, 700, 20, 184, 18, 3 },
+    { IDC_TITLE, WC_STATIC, L"SplitDisplay", SS_LEFT, 16, 12, 250, 28, 2, kEveryTab },
+    { IDC_VERSION, WC_STATIC, L"", SS_RIGHT, 700, 20, 184, 18, 3, kEveryTab },
+    { IDC_TAB_DISPLAYS, WC_BUTTON, L"Displays", BS_OWNERDRAW | WS_TABSTOP, 16, 46, 88, 30, 0, kEveryTab },
+    { IDC_TAB_GENERAL, WC_BUTTON, L"General", BS_OWNERDRAW | WS_TABSTOP, 104, 46, 84, 30, 0, kEveryTab },
+    { IDC_TAB_ADVANCED, WC_BUTTON, L"Advanced", BS_OWNERDRAW | WS_TABSTOP, 188, 46, 96, 30, 0, kEveryTab },
+    { IDC_TAB_DEBUG, WC_BUTTON, L"Debug", BS_OWNERDRAW | WS_TABSTOP, 284, 46, 76, 30, 0, kEveryTab },
+    { IDC_TAB_LINE, WC_STATIC, L"", SS_OWNERDRAW, 0, 76, 900, 1, 0, kEveryTab },
 
-    { IDC_DRIVER_L, WC_STATIC, L"Driver", SS_LEFT, 16, 56, 80, 20, 1 },
-    { IDC_DRIVER, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 100, 56, 330, 20, 0 },
-    { IDC_DISPLAY_L, WC_STATIC, L"Display", SS_LEFT, 16, 80, 80, 20, 1 },
-    { IDC_DISPLAY, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 100, 80, 330, 20, 0 },
-    { IDC_SPLIT_L, WC_STATIC, L"Split", SS_LEFT, 16, 104, 80, 20, 1 },
-    { IDC_SPLIT, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 100, 104, 330, 20, 0 },
-    { IDC_DISPLAYS_L, WC_STATIC, L"Displays: click one to choose and edit it", SS_LEFT, 16, 140, 414, 20, 1 },
-    { IDC_MAP, kMapClass, L"", WS_TABSTOP, 16, 162, 414, 158, 0 },
-    { IDC_PICK_INFO, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 16, 330, 270, 20, 0 },
-    { IDC_PICK, WC_BUTTON, L"Split this display", BS_PUSHBUTTON | WS_TABSTOP, 294, 325, 136, 28, 0 },
-    { IDC_START, WC_BUTTON, L"Start split", BS_PUSHBUTTON | WS_TABSTOP, 16, 366, 203, 34, 0 },
-    { IDC_STOP, WC_BUTTON, L"Stop split", BS_PUSHBUTTON | WS_TABSTOP, 227, 366, 203, 34, 0 },
-    { IDC_AUTOSTART, WC_BUTTON, L"Start splitting automatically when I sign in", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 410, 414, 22, 0 },
-    { IDC_NO_TEARING, WC_BUTTON, L"Prevent tearing (adds about one frame of latency)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 434, 414, 22, 0 },
-    { IDC_COMPAT, WC_BUTTON, L"Compatibility mode (like 0.4.3: slower, most conservative)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 458, 414, 22, 0 },
-    { IDC_LOGS, WC_BUTTON, L"Open logs", BS_PUSHBUTTON | WS_TABSTOP, 16, 490, 92, 28, 0 },
-    { IDC_INSTALL, WC_BUTTON, L"Install now", BS_PUSHBUTTON | WS_TABSTOP, 114, 490, 104, 28, 0 },
-    { IDC_UPDATE, WC_BUTTON, L"Check update", BS_PUSHBUTTON | WS_TABSTOP, 224, 490, 116, 28, 0 },
-    { IDC_UNINSTALL, WC_BUTTON, L"Uninstall...", BS_PUSHBUTTON | WS_TABSTOP, 346, 490, 84, 28, 0 },
-    { IDC_UPDATE_INFO, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 16, 526, 414, 28, 3 },
-    { IDC_HINT, WC_STATIC, L"Emergency exit while split: Ctrl+Alt+Shift+F12", SS_LEFT, 16, 560, 414, 20, 3 },
-    { IDC_LINK, WC_STATIC, L"github.com/Haku0002/SplitDisplay", SS_LEFT | SS_NOTIFY, 16, 582, 260, 20, 4 },
+    { IDC_DRIVER_L, WC_STATIC, L"Driver", SS_LEFT, 16, 90, 80, 20, 1, kTabDisplays },
+    { IDC_DRIVER, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 100, 90, 204, 20, 0, kTabDisplays },
+    { IDC_INSTALL_NOW, WC_BUTTON, L"Install now", BS_PUSHBUTTON | WS_TABSTOP, 314, 86, 116, 28, 0, kTabDisplays },
+    { IDC_DISPLAY_L, WC_STATIC, L"Display", SS_LEFT, 16, 114, 80, 20, 1, kTabDisplays },
+    { IDC_DISPLAY, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 100, 114, 330, 20, 0, kTabDisplays },
+    { IDC_SPLIT_L, WC_STATIC, L"Split", SS_LEFT, 16, 138, 80, 20, 1, kTabDisplays },
+    { IDC_SPLIT, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 100, 138, 330, 20, 0, kTabDisplays },
+    { IDC_DISPLAYS_L, WC_STATIC, L"Displays: click one to choose and edit it", SS_LEFT, 16, 174, 414, 20, 1, kTabDisplays },
+    { IDC_MAP, kMapClass, L"", WS_TABSTOP, 16, 196, 414, 158, 0, kTabDisplays },
+    { IDC_PICK_INFO, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 16, 364, 270, 20, 0, kTabDisplays },
+    { IDC_PICK, WC_BUTTON, L"Split this display", BS_PUSHBUTTON | WS_TABSTOP, 294, 359, 136, 28, 0, kTabDisplays },
+    { IDC_START, WC_BUTTON, L"Start split", BS_PUSHBUTTON | WS_TABSTOP, 16, 400, 203, 34, 0, kTabDisplays },
+    { IDC_STOP, WC_BUTTON, L"Stop split", BS_PUSHBUTTON | WS_TABSTOP, 227, 400, 203, 34, 0, kTabDisplays },
+    { IDC_REFRESH_L, WC_STATIC, L"Refresh rate", SS_LEFT, 16, 448, 203, 20, 1, kTabDisplays },
+    { IDC_REFRESH, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 16, 470, 203, 200, 0, kTabDisplays },
+    { IDC_PRIMARY_L, WC_STATIC, L"Main display", SS_LEFT, 227, 448, 203, 20, 1, kTabDisplays },
+    { IDC_PRIMARY, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 227, 470, 203, 200, 0, kTabDisplays },
+    { IDC_HINT, WC_STATIC, L"Emergency exit while split: Ctrl+Alt+Shift+F12", SS_LEFT, 16, 510, 414, 20, 3, kTabDisplays },
 
-    { IDC_LAYOUT_L, WC_STATIC, L"Layout", SS_LEFT, 452, 56, 100, 20, 1 },
-    { IDC_PRESET, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 452, 80, 250, 300, 0 },
-    { IDC_CANVAS, kCanvasClass, L"", WS_TABSTOP, 452, 114, 250, 382, 0 },
+    { IDC_LAYOUT_L, WC_STATIC, L"Layout", SS_LEFT, 452, 90, 100, 20, 1, kTabDisplays },
+    { IDC_PRESET, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 452, 114, 250, 300, 0, kTabDisplays },
+    { IDC_CANVAS, kCanvasClass, L"", WS_TABSTOP, 452, 148, 250, 382, 0, kTabDisplays },
 
-    { IDC_SEL, WC_STATIC, L"", SS_LEFT, 716, 80, 168, 52, 0 },
-    { IDC_EQUAL_L, WC_STATIC, L"Equal split", SS_LEFT, 716, 142, 168, 20, 1 },
-    { IDC_EQUAL_DIR, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 716, 164, 168, 200, 0 },
-    { IDC_EQUAL_N, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 716, 196, 70, 300, 0 },
-    { IDC_EQUAL_GO, WC_BUTTON, L"Cut", BS_PUSHBUTTON | WS_TABSTOP, 794, 195, 90, 26, 0 },
-    { IDC_MERGE, WC_BUTTON, L"Undo this cut", BS_PUSHBUTTON | WS_TABSTOP, 716, 230, 168, 26, 0 },
-    { IDC_MANUAL_L, WC_STATIC, L"Manual", SS_LEFT, 716, 276, 168, 20, 1 },
-    { IDC_MANUAL_INFO, WC_STATIC, L"", SS_LEFT, 716, 298, 168, 52, 0 },
-    { IDC_MANUAL_POS, WC_EDIT, L"", ES_NUMBER | ES_RIGHT | WS_BORDER | WS_TABSTOP, 716, 354, 80, 24, 0 },
-    { IDC_MANUAL_SET, WC_BUTTON, L"Move line", BS_PUSHBUTTON | WS_TABSTOP, 804, 353, 80, 26, 0 },
+    { IDC_SEL, WC_STATIC, L"", SS_LEFT, 716, 114, 168, 52, 0, kTabDisplays },
+    { IDC_EQUAL_L, WC_STATIC, L"Equal split", SS_LEFT, 716, 176, 168, 20, 1, kTabDisplays },
+    { IDC_EQUAL_DIR, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 716, 198, 168, 200, 0, kTabDisplays },
+    { IDC_EQUAL_N, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 716, 230, 70, 300, 0, kTabDisplays },
+    { IDC_EQUAL_GO, WC_BUTTON, L"Cut", BS_PUSHBUTTON | WS_TABSTOP, 794, 229, 90, 26, 0, kTabDisplays },
+    { IDC_MERGE, WC_BUTTON, L"Undo this cut", BS_PUSHBUTTON | WS_TABSTOP, 716, 264, 168, 26, 0, kTabDisplays },
+    { IDC_MANUAL_L, WC_STATIC, L"Manual", SS_LEFT, 716, 310, 168, 20, 1, kTabDisplays },
+    { IDC_MANUAL_INFO, WC_STATIC, L"", SS_LEFT, 716, 332, 168, 52, 0, kTabDisplays },
+    { IDC_MANUAL_POS, WC_EDIT, L"", ES_NUMBER | ES_RIGHT | WS_BORDER | WS_TABSTOP, 716, 388, 80, 24, 0, kTabDisplays },
+    { IDC_MANUAL_SET, WC_BUTTON, L"Move line", BS_PUSHBUTTON | WS_TABSTOP, 804, 387, 80, 26, 0, kTabDisplays },
+    { IDC_LAYOUT_STATE, WC_STATIC, L"", SS_LEFT, 716, 430, 168, 38, 3, kTabDisplays },
+    { IDC_LAYOUT_APPLY, WC_BUTTON, L"Apply layout", BS_PUSHBUTTON | WS_TABSTOP, 716, 470, 168, 30, 0, kTabDisplays },
+    { IDC_LAYOUT_DISCARD, WC_BUTTON, L"Discard changes", BS_PUSHBUTTON | WS_TABSTOP, 716, 504, 168, 26, 0, kTabDisplays },
 
-    { IDC_LAYOUT_STATE, WC_STATIC, L"", SS_LEFT, 716, 396, 168, 38, 3 },
-    { IDC_LAYOUT_APPLY, WC_BUTTON, L"Apply layout", BS_PUSHBUTTON | WS_TABSTOP, 716, 438, 168, 30, 0 },
-    { IDC_LAYOUT_DISCARD, WC_BUTTON, L"Discard changes", BS_PUSHBUTTON | WS_TABSTOP, 716, 472, 168, 26, 0 },
-    { IDC_REFRESH_L, WC_STATIC, L"Refresh rate", SS_LEFT, 716, 504, 168, 20, 1 },
-    { IDC_REFRESH, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 716, 526, 168, 200, 0 },
-    { IDC_PRIMARY_L, WC_STATIC, L"Main display", SS_LEFT, 716, 556, 168, 20, 1 },
-    { IDC_PRIMARY, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 716, 578, 168, 200, 0 },
+    { IDC_STARTUP_L, WC_STATIC, L"Startup", SS_LEFT, 16, 90, 400, 20, 1, kTabGeneral },
+    { IDC_AUTOSTART, WC_BUTTON, L"Start splitting automatically when I sign in", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 114, 600, 22, 0, kTabGeneral },
+    { IDC_UPDATES_L, WC_STATIC, L"Updates", SS_LEFT, 16, 156, 400, 20, 1, kTabGeneral },
+    { IDC_UPDATE, WC_BUTTON, L"Check update", BS_PUSHBUTTON | WS_TABSTOP, 16, 180, 160, 28, 0, kTabGeneral },
+    { IDC_SETUP_L, WC_STATIC, L"Installation", SS_LEFT, 16, 228, 400, 20, 1, kTabGeneral },
+    { IDC_INSTALL, WC_BUTTON, L"Install now", BS_PUSHBUTTON | WS_TABSTOP, 16, 252, 160, 28, 0, kTabGeneral },
+    { IDC_UNINSTALL, WC_BUTTON, L"Uninstall...", BS_PUSHBUTTON | WS_TABSTOP, 184, 252, 120, 28, 0, kTabGeneral },
+    { IDC_ABOUT_L, WC_STATIC, L"About", SS_LEFT, 16, 300, 400, 20, 1, kTabGeneral },
+    { IDC_LINK, WC_STATIC, L"github.com/Haku0002/SplitDisplay", SS_LEFT | SS_NOTIFY, 16, 324, 260, 20, 4, kTabGeneral },
+
+    // SS_NOTIFY on a label: it takes the mouse, so its tooltip shows.
+    { IDC_MODE_L, WC_STATIC, L"Display method", SS_LEFT | SS_NOTIFY, 16, 90, 160, 20, 1, kTabAdvanced },
+    { IDC_MODE, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 16, 114, 380, 200, 0, kTabAdvanced },
+    { IDC_WINDOW_L, WC_STATIC, L"Window mode", SS_LEFT, 16, 162, 720, 20, 1, kTabAdvanced },
+    { IDC_NO_TEARING, WC_BUTTON, L"Prevent tearing (adds about one frame of latency)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 186, 600, 22, 0, kTabAdvanced },
+    { IDC_COMPAT, WC_BUTTON, L"Compatibility mode (like 0.4.3: slower, most conservative)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 210, 600, 22, 0, kTabAdvanced },
+    { IDC_CURSOR_L, WC_STATIC, L"Cursor updates", SS_LEFT | SS_NOTIFY, 16, 246, 160, 20, 0, kTabAdvanced },
+    { IDC_CURSOR_RATE, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 16, 268, 380, 200, 0, kTabAdvanced },
+
+    { IDC_FILES_L, WC_STATIC, L"Logs and settings", SS_LEFT, 16, 90, 400, 20, 1, kTabDebug },
+    { IDC_FILES_PATH, WC_STATIC, L"", SS_LEFT | SS_PATHELLIPSIS, 16, 114, 720, 18, 3, kTabDebug },
+    { IDC_LOGS, WC_BUTTON, L"Open folder", BS_PUSHBUTTON | WS_TABSTOP, 16, 138, 150, 28, 0, kTabDebug },
+    { IDC_CONFIG, WC_BUTTON, L"Open config.ini", BS_PUSHBUTTON | WS_TABSTOP, 174, 138, 150, 28, 0, kTabDebug },
+    { IDC_STATS, WC_BUTTON, L"Log frame statistics every 10 seconds", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 178, 600, 22, 0, kTabDebug },
+    { IDC_TEST_L, WC_STATIC, L"Test split", SS_LEFT, 16, 220, 400, 20, 1, kTabDebug },
+    { IDC_TEST, WC_BUTTON, L"Split for 30 seconds", BS_PUSHBUTTON | WS_TABSTOP, 16, 244, 200, 28, 0, kTabDebug },
+    { IDC_REVERT_L, WC_STATIC, L"Recovery", SS_LEFT, 16, 292, 400, 20, 1, kTabDebug },
+    { IDC_REVERT, WC_BUTTON, L"Restore displays", BS_PUSHBUTTON | WS_TABSTOP, 16, 316, 200, 28, 0, kTabDebug },
+
+    { IDC_FOOT_LINE, WC_STATIC, L"", SS_OWNERDRAW, 0, 542, 900, 1, 0, kEveryTab },
+    { IDC_UPDATE_INFO, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 16, 550, 868, 18, 3, kEveryTab },
 };
-constexpr int kClientW = 900, kClientH = 612;
+constexpr int kClientW = 900, kClientH = 576;
+
+// What a control does, shown while the mouse rests on it. `also` is a second control with the same
+// text: the option's label, which still answers while the option itself is greyed out.
+struct Tip
+{
+    int id, also;
+    const wchar_t* text;
+};
+
+const Tip kTips[] = {
+    { IDC_INSTALL, IDC_INSTALL_NOW,
+        L"Signs and installs the virtual display driver and copies SplitDisplay to Program Files. Doing it again repairs the installation." },
+    { IDC_UNINSTALL, 0, L"Removes SplitDisplay, its driver and its certificate, and restores the display." },
+    { IDC_UPDATE, 0,
+        L"Looks on GitHub for a newer release; this also happens when the window starts and every six hours. An upgrade is downloaded, "
+        L"verified and installed in place." },
+    { IDC_LINK, 0, L"Source code, releases and the issue tracker." },
+    { IDC_MODE, IDC_MODE_L,
+        L"Exclusive mode takes the display off the desktop and draws on it directly; only some Windows editions allow that (Enterprise, "
+        L"Pro for Workstations).\nWindow mode leaves the display on the desktop and covers it with a window.\nChanging this restarts a "
+        L"running split." },
+    { IDC_NO_TEARING, 0, L"Frames wait for the display's refresh, so fast motion shows no tear lines.\nRestarts a running split." },
+    { IDC_COMPAT, 0,
+        L"Windows draws the cursor, whole frames are copied and frames wait for the display's refresh. Try it if the picture or the cursor "
+        L"misbehaves.\nRestarts a running split." },
+    { IDC_CURSOR_RATE, IDC_CURSOR_L,
+        L"How often a moving cursor is redrawn while nothing else on the display changes. Every redraw copies the whole display image, so "
+        L"a limit saves GPU work with a fast mouse; the cursor is then shown up to one interval later. Frames from applications are never "
+        L"delayed.\nChanging this restarts a running split." },
+    { IDC_STATS, 0,
+        L"Window mode writes frame and present rates, the time from present to scanout and the copy time to splitdisplay.log.\nRestarts "
+        L"a running split." },
+    { IDC_TEST, 0, L"Splits for 30 seconds, then restores the displays by itself. Asks for administrator rights." },
+    { IDC_REVERT, 0,
+        L"Stops the split, gives every display back to the desktop and unplugs the virtual monitors. Asks for administrator rights." },
+};
 
 // Region fill colors (light / dark) and the selection accent.
 const COLORREF kRegionColors[] = { RGB(0xDC, 0xE9, 0xF8), RGB(0xE3, 0xF1, 0xDF), RGB(0xFB, 0xEB, 0xD7), RGB(0xEE, 0xE3, 0xF6),
@@ -260,9 +370,34 @@ void MakeFonts()
     g.title = CreateFontIndirectW(&lf);
 }
 
+void CreateTips()
+{
+    g.tips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT,
+        CW_USEDEFAULT, CW_USEDEFAULT, g.wnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    for (auto& tip : kTips)
+    {
+        for (int id : { tip.id, tip.also })
+        {
+            if (!id) continue;
+            TOOLINFOW ti{ sizeof(ti) };
+            ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            ti.hwnd = g.wnd;
+            ti.uId = (UINT_PTR)Ctl(id);
+            ti.lpszText = const_cast<wchar_t*>(tip.text);
+            SendMessageW(g.tips, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+        }
+    }
+    SendMessageW(g.tips, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000); // long enough to read a paragraph
+}
+
 void Layout()
 {
     MakeFonts();
+    if (g.tips)
+    {
+        SendMessageW(g.tips, WM_SETFONT, (WPARAM)g.font, FALSE);
+        SendMessageW(g.tips, TTM_SETMAXTIPWIDTH, 0, S(380)); // a width makes the text wrap and honours line breaks
+    }
     for (auto& it : kItems)
     {
         HWND h = Ctl(it.id);
@@ -315,6 +450,7 @@ void ApplyTheme()
     if (g.inputBrush) DeleteObject(g.inputBrush);
     g.bgBrush = brush;
     g.inputBrush = inBrush;
+    if (g.tips) SetWindowTheme(g.tips, g.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     for (auto& it : kItems)
     {
         HWND h = Ctl(it.id);
@@ -342,6 +478,82 @@ void ApplyTheme()
     InvalidateRect(g.wnd, nullptr, TRUE);
 }
 
+// Secondary text: explanations and state notes.
+bool IsMutedText(int id)
+{
+    switch (id)
+    {
+    case IDC_VERSION:
+    case IDC_HINT:
+    case IDC_LAYOUT_STATE:
+    case IDC_MANUAL_INFO:
+    case IDC_UPDATE_INFO:
+    case IDC_FILES_PATH: return true;
+    }
+    return false;
+}
+
+// "Install now" also sits next to the driver state on the Displays tab, for as long as the driver
+// is missing: a first start needs nothing but that tab.
+void ShowInstallNow()
+{
+    ShowWindow(Ctl(IDC_INSTALL_NOW), g.tab == kTabDisplays && g.problem ? SW_SHOW : SW_HIDE);
+}
+
+// The tabs are plain child controls of the one window: switching shows those of one tab.
+void ShowTab(int tab)
+{
+    g.tab = tab;
+    // WM_SETREDRAW would mark a hidden window visible, so only while it is on screen.
+    bool visible = IsWindowVisible(g.wnd) != FALSE;
+    if (visible) SendMessageW(g.wnd, WM_SETREDRAW, FALSE, 0);
+    for (auto& it : kItems) ShowWindow(Ctl(it.id), it.tab == kEveryTab || it.tab == tab ? SW_SHOW : SW_HIDE);
+    ShowInstallNow();
+    if (visible)
+    {
+        SendMessageW(g.wnd, WM_SETREDRAW, TRUE, 0);
+        RedrawWindow(g.wnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+
+// Ctrl+Tab / Ctrl+Shift+Tab. The focus goes to the tab's button: the control that had it is hidden.
+void NextTab(int step)
+{
+    ShowTab((g.tab + step + kTabCount) % kTabCount);
+    SetFocus(Ctl(IDC_TAB_DISPLAYS + g.tab));
+}
+
+// A tab button: its name, and an accent bar under the current one. Owner-drawn because the
+// common tab control has no dark theme.
+void DrawTab(const DRAWITEMSTRUCT& di)
+{
+    bool current = (int)di.CtlID - IDC_TAB_DISPLAYS == g.tab;
+    RECT rc = di.rcItem;
+    FillRect(di.hDC, &rc, g.bgBrush ? g.bgBrush : GetSysColorBrush(COLOR_WINDOW));
+    wchar_t text[32];
+    GetWindowTextW(di.hwndItem, text, 32);
+    HGDIOBJ oldFont = SelectObject(di.hDC, current ? g.bold : g.font);
+    SetBkMode(di.hDC, TRANSPARENT);
+    SetTextColor(di.hDC, current ? TextColor() : MutedTextColor());
+    DrawTextW(di.hDC, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(di.hDC, oldFont);
+    if (current)
+    {
+        RECT bar{ rc.left + S(8), rc.bottom - S(3), rc.right - S(8), rc.bottom };
+        HBRUSH accent = CreateSolidBrush(AccentColor());
+        FillRect(di.hDC, &bar, accent);
+        DeleteObject(accent);
+    }
+    if ((di.itemState & ODS_FOCUS) && !(di.itemState & ODS_NOFOCUSRECT))
+    {
+        RECT focus = rc;
+        InflateRect(&focus, -S(4), -S(5));
+        SetBkColor(di.hDC, BgColor());
+        SetTextColor(di.hDC, TextColor());
+        DrawFocusRect(di.hDC, &focus);
+    }
+}
+
 bool IsRunning()
 {
     HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, kInstanceMutexName);
@@ -364,6 +576,14 @@ std::wstring Describe(const PanelTarget& t)
     auto c = ConnectorName(t.connector);
     if (!c.empty()) d += L"  " + c;
     return d;
+}
+
+// Where the logs, config.ini and runtime.ini are.
+std::wstring DataDir()
+{
+    wchar_t p[MAX_PATH];
+    ExpandEnvironmentStringsW(L"%ProgramData%\\SplitDisplay", p, MAX_PATH);
+    return p;
 }
 
 std::wstring RuntimePath()
@@ -601,34 +821,109 @@ void UpdateAutostart()
     Button_SetCheck(Ctl(IDC_AUTOSTART), s == AutostartState::Enabled ? BST_CHECKED : BST_UNCHECKED);
 }
 
-// "Prevent tearing" (tearing=0) and "Compatibility mode" (compat=1) in config.ini. Compatibility
-// mode is the 0.4.3 pipeline (OS-drawn cursor, whole frames, synced presents), which already never
-// tears, so the tearing box is shown checked and greyed out while it is on.
-void UpdatePerformanceOptions()
+// Display method (mode in config.ini); the compositor decides the same way in ChooseWindowMode().
+enum Mode : int { kModeAuto, kModeExclusive, kModeWindow };
+const wchar_t* const kModeValues[] = { L"auto", L"exclusive", L"window" };
+
+int ConfiguredMode()
 {
+    auto mode = LoadConfigValue(L"mode");
+    return _wcsicmp(mode.c_str(), L"exclusive") == 0 ? kModeExclusive : _wcsicmp(mode.c_str(), L"window") == 0 ? kModeWindow : kModeAuto;
+}
+
+// "Cursor updates" choices (cursor_rate): presents a second that carry only a cursor move, 0 for
+// no limit.
+const int kCursorRates[] = { 0, 1000, 500, 250 };
+
+// The Advanced tab, and the statistics box of the Debug tab, from [SplitDisplay] in config.ini.
+// "Prevent tearing" (tearing=0), "Compatibility mode" (compat=1) and the cursor rate belong to
+// window mode and are greyed out while the display method is exclusive. Compatibility mode is the
+// 0.4.3 pipeline (OS-drawn cursor, whole frames, synced presents): it never tears and has no cursor
+// of its own, so the tearing box is shown checked and both are greyed out while it is on.
+void UpdateAdvancedOptions()
+{
+    bool licensed = SpecializedDisplaysLicensed();
+    int mode = ConfiguredMode();
+    bool window = mode == kModeWindow || (mode == kModeAuto && !licensed);
+
+    g.modes = { kModeAuto };
+    if (licensed || mode == kModeExclusive) g.modes.push_back(kModeExclusive); // not offered where Windows refuses it
+    g.modes.push_back(kModeWindow);
+    HWND modeBox = Ctl(IDC_MODE);
+    SendMessageW(modeBox, CB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < g.modes.size(); i++)
+    {
+        const wchar_t* text = g.modes[i] == kModeAuto      ? (licensed ? L"Automatic (exclusive mode on this PC)" : L"Automatic (window mode on this PC)")
+                            : g.modes[i] == kModeExclusive ? (licensed ? L"Exclusive mode" : L"Exclusive mode (not available on this Windows edition)")
+                                                           : L"Window mode";
+        SendMessageW(modeBox, CB_ADDSTRING, 0, (LPARAM)text);
+        if (g.modes[i] == mode) SendMessageW(modeBox, CB_SETCURSEL, i, 0);
+    }
+    EnableWindow(modeBox, !g.busy);
+    SetWindowTextW(Ctl(IDC_WINDOW_L), window ? L"Window mode" : L"Window mode (not in use: the display method is exclusive)");
+
     bool compat = ReadConfigInt(L"compat", 0) != 0;
     bool noTearing = ReadConfigInt(L"tearing", 1) == 0;
     Button_SetCheck(Ctl(IDC_COMPAT), compat ? BST_CHECKED : BST_UNCHECKED);
     Button_SetCheck(Ctl(IDC_NO_TEARING), compat || noTearing ? BST_CHECKED : BST_UNCHECKED);
-    EnableWindow(Ctl(IDC_NO_TEARING), !compat);
+    EnableWindow(Ctl(IDC_COMPAT), window && !g.busy);
+    EnableWindow(Ctl(IDC_NO_TEARING), window && !compat && !g.busy);
+
+    int rate = std::max(0, ReadConfigInt(L"cursor_rate", kDefaultCursorRate));
+    g.cursorRates.assign(std::begin(kCursorRates), std::end(kCursorRates));
+    if (std::find(g.cursorRates.begin(), g.cursorRates.end(), rate) == g.cursorRates.end()) g.cursorRates.push_back(rate); // typed into config.ini
+    HWND rateBox = Ctl(IDC_CURSOR_RATE);
+    SendMessageW(rateBox, CB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < g.cursorRates.size(); i++)
+    {
+        int r = g.cursorRates[i];
+        std::wstring text = r ? L"Up to " + std::to_wstring(r) + L" times a second" : L"Every mouse report (no limit)";
+        if (r == kDefaultCursorRate) text += L" (default)";
+        SendMessageW(rateBox, CB_ADDSTRING, 0, (LPARAM)text.c_str());
+        if (r == rate) SendMessageW(rateBox, CB_SETCURSEL, i, 0);
+    }
+    EnableWindow(rateBox, window && !compat && !g.busy);
+
+    Button_SetCheck(Ctl(IDC_STATS), ReadConfigInt(L"stats", 0) != 0 ? BST_CHECKED : BST_UNCHECKED);
+    EnableWindow(Ctl(IDC_STATS), !g.busy);
 }
 
 void RestartIfRunning();
 
-void OnPerformanceOption(int id)
+// Saves one [SplitDisplay] value of config.ini and restarts a running split: the compositor reads
+// these when a session starts.
+void SaveOption(const wchar_t* key, const wchar_t* value)
 {
-    bool on = Button_GetCheck(Ctl(id)) == BST_CHECKED;
-    bool ok = id == IDC_COMPAT ? SaveConfigValue(L"compat", on ? L"1" : L"0") : SaveConfigValue(L"tearing", on ? L"0" : L"1");
-    if (!ok)
+    if (!SaveConfigValue(key, value))
     {
         MessageBoxW(g.wnd, L"Could not save config.ini. Check write access to the SplitDisplay folder under ProgramData.", L"SplitDisplay", MB_ICONERROR);
+        UpdateAdvancedOptions();
+        return;
     }
-    else
-    {
-        Log(L"gui: %s %s", id == IDC_COMPAT ? L"compatibility mode" : L"prevent tearing", on ? L"on" : L"off");
-        RestartIfRunning(); // the compositor reads these when a session starts
-    }
-    UpdatePerformanceOptions();
+    Log(L"gui: %s=%s", key, value);
+    UpdateAdvancedOptions();
+    RestartIfRunning();
+}
+
+void OnCheckOption(int id)
+{
+    bool on = Button_GetCheck(Ctl(id)) == BST_CHECKED;
+    if (id == IDC_NO_TEARING) SaveOption(L"tearing", on ? L"0" : L"1");
+    else SaveOption(id == IDC_COMPAT ? L"compat" : L"stats", on ? L"1" : L"0");
+}
+
+void OnMode()
+{
+    int sel = (int)SendMessageW(Ctl(IDC_MODE), CB_GETCURSEL, 0, 0);
+    if (sel < 0 || sel >= (int)g.modes.size() || g.modes[sel] == ConfiguredMode()) return;
+    SaveOption(L"mode", kModeValues[g.modes[sel]]);
+}
+
+void OnCursorRate()
+{
+    int sel = (int)SendMessageW(Ctl(IDC_CURSOR_RATE), CB_GETCURSEL, 0, 0);
+    if (sel < 0 || sel >= (int)g.cursorRates.size() || g.cursorRates[sel] == ReadConfigInt(L"cursor_rate", kDefaultCursorRate)) return;
+    SaveOption(L"cursor_rate", std::to_wstring(g.cursorRates[sel]).c_str());
 }
 
 #pragma region Layout editor
@@ -1149,6 +1444,7 @@ void UpdateTrayTip();
 
 void UpdateStatus(bool rebuildMap)
 {
+    g.statusTick = GetTickCount64();
     wchar_t buf[256];
     SharedView shm;
     bool driver = shm.OpenReadOnly() || shm.Open();
@@ -1156,8 +1452,8 @@ void UpdateStatus(bool rebuildMap)
     bool installedCurrent = driver && IsInstalledAndCurrent();
     SetWindowTextW(Ctl(IDC_DRIVER),
         driver      ? L"Installed and loaded"
-      : olderDriver ? L"Outdated driver loaded — click Install now below"
-                    : L"Not loaded — click Install now below");
+      : olderDriver ? L"Outdated driver loaded"
+                    : L"Not loaded");
 
     g.panels = LoadPanels();
     const auto& panels = g.panels;
@@ -1199,7 +1495,11 @@ void UpdateStatus(bool rebuildMap)
     EnableWindow(Ctl(IDC_START), !g.busy && driver && !g.running);
     EnableWindow(Ctl(IDC_STOP), !g.busy && g.running);
     EnableWindow(Ctl(IDC_INSTALL), !g.busy);
+    EnableWindow(Ctl(IDC_INSTALL_NOW), !g.busy);
+    ShowInstallNow();
     EnableWindow(Ctl(IDC_UPDATE), !g.busy && !g.checkingUpdate);
+    EnableWindow(Ctl(IDC_TEST), !g.busy && driver && !g.running);
+    EnableWindow(Ctl(IDC_REVERT), !g.busy);
     wchar_t pfUninst[MAX_PATH] = {};
     ExpandEnvironmentStringsW(L"%ProgramFiles%\\SplitDisplay\\Uninstall.cmd", pfUninst, MAX_PATH);
     bool hasUninst = GetFileAttributesW((ExeDir() + L"\\Uninstall.cmd").c_str()) != INVALID_FILE_ATTRIBUTES ||
@@ -1215,6 +1515,14 @@ void UpdateStatus(bool rebuildMap)
 }
 
 void UpdateStatus() { UpdateStatus(true); }
+
+// Hidden in the tray the window does not poll (see WM_WINDOWPOSCHANGED): the status is brought
+// up to date when someone is about to look at it.
+void RefreshIfStale(bool rebuildMap)
+{
+    if (g.busy || g.dragging || GetTickCount64() - g.statusTick < 1000) return;
+    UpdateStatus(rebuildMap);
+}
 
 void StartCompositor()
 {
@@ -1253,22 +1561,30 @@ void StopCompositor()
     for (int i = 0; i < 300 && IsRunning(); i++) Sleep(100);
 }
 
-// Runs this exe with arguments and waits; returns its exit code (-1 if it could not start).
-// Commands that need elevation relaunch themselves elevated inside the child, which waits
-// for the elevated twin, so the code that comes back is the real result.
-int RunSelfAndWait(const std::wstring& args)
+// Starts this exe with arguments. Returns the process handle for the caller to close, or null.
+HANDLE StartSelf(const std::wstring& args)
 {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\" " + args;
     STARTUPINFOW si{ sizeof(si) };
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return -1;
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return nullptr;
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
+    return pi.hProcess;
+}
+
+// Runs this exe with arguments and waits; returns its exit code (-1 if it could not start).
+// Commands that need elevation relaunch themselves elevated inside the child, which waits
+// for the elevated twin, so the code that comes back is the real result.
+int RunSelfAndWait(const std::wstring& args)
+{
+    HANDLE process = StartSelf(args);
+    if (!process) return -1;
+    WaitForSingleObject(process, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(process, &code);
+    CloseHandle(process);
     return (int)code;
 }
 
@@ -1349,6 +1665,7 @@ void Busy(F&& work)
 {
     g.busy = true;
     UpdateStatus();
+    UpdateAdvancedOptions();
     std::thread([work = std::forward<F>(work)] {
         work();
         PostMessageW(g.wnd, WM_APP_BUSY_DONE, 0, 0);
@@ -1526,17 +1843,37 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         for (auto& it : kItems)
             CreateWindowExW(0, it.cls, it.text, WS_CHILD | WS_VISIBLE | it.style, 0, 0, 10, 10, wnd, (HMENU)(INT_PTR)it.id, nullptr, nullptr);
         SetWindowTextW(Ctl(IDC_VERSION), L"v" _CRT_WIDE(SPLITDISPLAY_VERSION));
+        SetWindowTextW(Ctl(IDC_FILES_PATH), DataDir().c_str());
+        CreateTips();
         Layout();
+        ShowTab(kTabDisplays);
         ApplyTheme();
         InitLayoutControls();
         LoadDraftFromConfig();
         UpdateAutostart();
-        UpdatePerformanceOptions();
+        UpdateAdvancedOptions();
         AddTray();
         UpdateStatus();
         StartUpdateCheck(false, false);
-        SetTimer(wnd, kTimer, 1000, nullptr);
+        SetTimer(wnd, kUpdateTimer, 6 * 60 * 60 * 1000, nullptr);
         return 0;
+    }
+    case WM_WINDOWPOSCHANGED:
+    {
+        // The status timer runs only while the window is on screen. Closed to the tray, the process
+        // sleeps: display and device changes still arrive as messages, and the tray icon refreshes
+        // the status when it is touched.
+        UINT flags = ((WINDOWPOS*)lp)->flags;
+        if (flags & SWP_SHOWWINDOW)
+        {
+            SetTimer(wnd, kTimer, 1000, nullptr);
+            RefreshIfStale(true);
+        }
+        else if (flags & SWP_HIDEWINDOW)
+        {
+            KillTimer(wnd, kTimer);
+        }
+        break;
     }
     case WM_DPICHANGED:
     {
@@ -1548,12 +1885,9 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_TIMER:
-        if (!g.busy && !g.dragging)
-        {
-            int t = ++g.tick;
-            UpdateStatus(t % 5 == 0);
-            if (t % 21600 == 0) StartUpdateCheck(false, false); // check GitHub every 6 hours
-        }
+        if (g.busy || g.dragging) return 0;
+        if (wp == kUpdateTimer) StartUpdateCheck(false, false);
+        else UpdateStatus(++g.tick % 5 == 0);
         return 0;
     case WM_DISPLAYCHANGE:
     case WM_DEVICECHANGE:
@@ -1570,6 +1904,8 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_APP_TRAY:
+        // Any contact with the icon (hovering for the tooltip included) while the window is hidden.
+        if (!IsWindowVisible(wnd)) RefreshIfStale(false);
         switch (LOWORD(lp))
         {
         case WM_LBUTTONUP:
@@ -1625,7 +1961,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         if (info.ok && info.hasUpdate)
         {
             std::wstring banner = (info.isMajorOrMinor ? L"Major update " : L"New release ") + info.tag +
-                                  L" is available on GitHub — click 'Upgrade " + info.tag + L"' to install directly.";
+                                  L" is available on GitHub: 'Upgrade " + info.tag + L"' on the General tab installs it.";
             SetWindowTextW(Ctl(IDC_UPDATE_INFO), banner.c_str());
             if (g.promptOnUpdateFound)
             {
@@ -1658,7 +1994,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         else if (g.problem)
         {
-            SetWindowTextW(Ctl(IDC_UPDATE_INFO), L"Click 'Install now' above to sign and install the virtual display driver.");
+            SetWindowTextW(Ctl(IDC_UPDATE_INFO), L"Click 'Install now' on the Displays tab to sign and install the virtual display driver.");
         }
         return 0;
     }
@@ -1682,6 +2018,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             MessageBoxW(wnd, L"Could not change the logon task. See the log for details.", L"SplitDisplay", MB_ICONWARNING);
         }
         UpdateAutostart();
+        UpdateAdvancedOptions();
         UpdateStatus();
         return 0;
     }
@@ -1720,15 +2057,34 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             SetTextColor(dc, AccentColor());
         else if (id == IDC_UPDATE_INFO && g.updateInfo.hasUpdate)
             SetTextColor(dc, AccentColor());
-        else if (id == IDC_VERSION || id == IDC_HINT || id == IDC_LAYOUT_STATE || id == IDC_MANUAL_INFO || id == IDC_UPDATE_INFO)
+        else if (IsMutedText(id))
             SetTextColor(dc, MutedTextColor());
         else if (id == IDC_AUTOSTART_L && !IsWindowEnabled(Ctl(IDC_AUTOSTART)))
             SetTextColor(dc, MutedTextColor());
         return (LRESULT)(g.bgBrush ? g.bgBrush : GetSysColorBrush(COLOR_WINDOW));
     }
+    case WM_DRAWITEM:
+    {
+        auto* di = (DRAWITEMSTRUCT*)lp;
+        if (di->CtlID == IDC_TAB_LINE || di->CtlID == IDC_FOOT_LINE)
+        {
+            HBRUSH line = CreateSolidBrush(g.dark ? RGB(0x40, 0x40, 0x40) : RGB(0xD9, 0xD9, 0xD9));
+            FillRect(di->hDC, &di->rcItem, line);
+            DeleteObject(line);
+        }
+        else
+        {
+            DrawTab(*di);
+        }
+        return TRUE;
+    }
     case WM_COMMAND:
         switch (LOWORD(wp))
         {
+        case IDC_TAB_DISPLAYS:
+        case IDC_TAB_GENERAL:
+        case IDC_TAB_ADVANCED:
+        case IDC_TAB_DEBUG: ShowTab(LOWORD(wp) - IDC_TAB_DISPLAYS); break;
         case IDC_PICK: OnPick(); break;
         case IDC_START:
             Busy([] {
@@ -1749,8 +2105,16 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         case IDC_NO_TEARING:
-        case IDC_COMPAT: OnPerformanceOption(LOWORD(wp)); break;
-        case IDC_INSTALL: OnInstallLocal(); break;
+        case IDC_COMPAT:
+        case IDC_STATS: OnCheckOption(LOWORD(wp)); break;
+        case IDC_MODE:
+            if (HIWORD(wp) == CBN_SELCHANGE) OnMode();
+            break;
+        case IDC_CURSOR_RATE:
+            if (HIWORD(wp) == CBN_SELCHANGE) OnCursorRate();
+            break;
+        case IDC_INSTALL:
+        case IDC_INSTALL_NOW: OnInstallLocal(); break;
         case IDC_UPDATE: OnCheckOrUpgrade(); break;
         case IDC_LINK:
             ShellExecuteW(nullptr, L"open", L"https://github.com/Haku0002/SplitDisplay", nullptr, nullptr, SW_SHOWNORMAL);
@@ -1772,13 +2136,26 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             g.exiting = true;
             DestroyWindow(wnd);
             break;
-        case IDC_LOGS:
-        {
-            wchar_t dir[MAX_PATH];
-            ExpandEnvironmentStringsW(L"%ProgramData%\\SplitDisplay", dir, MAX_PATH);
-            ShellExecuteW(nullptr, L"open", dir, nullptr, nullptr, SW_SHOWNORMAL);
+        case IDC_LOGS: ShellExecuteW(nullptr, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+        case IDC_CONFIG:
+            // Before anything was saved there is no config.ini: show the folder it will be in.
+            if ((INT_PTR)ShellExecuteW(nullptr, L"open", (DataDir() + L"\\config.ini").c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+                ShellExecuteW(nullptr, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
-        }
+        case IDC_TEST:
+            // Not waited for: "run" relaunches itself elevated, and that instance restores the
+            // displays by itself when its time is up.
+            Busy([] {
+                if (HANDLE process = StartSelf(L"run --test 30")) CloseHandle(process);
+                for (int i = 0; i < 600 && !IsRunning(); i++) Sleep(50);
+            });
+            break;
+        case IDC_REVERT:
+            Busy([] {
+                StopCompositor();
+                RunSelfAndWait(L"revert");
+            });
+            break;
         case IDC_UNINSTALL: OnUninstall(); break;
         case IDC_PRESET:
             if (HIWORD(wp) == CBN_SELCHANGE) OnPreset();
@@ -1793,6 +2170,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         RemoveTray();
         KillTimer(wnd, kTimer);
+        KillTimer(wnd, kUpdateTimer);
         PostQuitMessage(0);
         return 0;
     }
@@ -1814,7 +2192,7 @@ int RunGui()
         return 0;
     }
 
-    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_LINK_CLASS };
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_LINK_CLASS | ICC_TAB_CLASSES }; // tab classes: the tooltip control
     InitCommonControlsEx(&icc);
 
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -1856,6 +2234,12 @@ int RunGui()
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
+        // Ctrl+Tab and Ctrl+Shift+Tab go through the tabs, as in a property sheet.
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB && (GetKeyState(VK_CONTROL) & 0x8000) && (msg.hwnd == wnd || IsChild(wnd, msg.hwnd)))
+        {
+            NextTab((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
+            continue;
+        }
         if (IsDialogMessageW(wnd, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);

@@ -42,7 +42,7 @@ bool PanelLocator::Rect(RECT& out)
 
 #pragma region WindowGuard
 
-static WindowGuard* g_activeGuard = nullptr; // read by the mouse hook, on the guard thread
+static WindowGuard* g_activeGuard = nullptr; // read by the mouse hook, on the hook thread
 
 void WindowGuard::Start(std::vector<ParkedPanel> parked)
 {
@@ -50,40 +50,43 @@ void WindowGuard::Start(std::vector<ParkedPanel> parked)
     m_Parked = std::move(parked);
     m_Remaximize.clear();
     m_MoveTries.clear();
+    m_Rects = {};
     m_Quit = false;
     g_activeGuard = this;
-    m_Thread = std::thread(&WindowGuard::Run, this);
+    m_SweepThread = std::thread(&WindowGuard::SweepLoop, this);
+    m_HookThread = std::thread(&WindowGuard::HookLoop, this);
 }
 
 void WindowGuard::Stop()
 {
-    if (!m_Thread.joinable()) return;
+    if (!m_HookThread.joinable()) return;
     m_Quit = true;
-    m_Thread.join();
+    m_HookThread.join();
+    m_SweepThread.join();
     if (g_activeGuard == this) g_activeGuard = nullptr;
 }
 
 void WindowGuard::RefreshRects(bool homes)
 {
+    CursorRects next;
     for (auto& p : m_Parked)
     {
         if (!p.where.Rect(p.rect)) p.rect = {};
         if (homes) DesktopRectOf(p.homeName, p.home); // keeps the last known rect if it is off right now
+        next.parked.push_back(p.rect);
     }
-    m_OpenMonitors.clear();
-    struct Ctx
-    {
-        WindowGuard* self;
-    } ctx{ this }; 
     EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM lp) -> BOOL {
-        auto* self = ((Ctx*)lp)->self;
+        auto* next = (CursorRects*)lp;
         MONITORINFO mi{ sizeof(mi) };
         if (!GetMonitorInfoW(m, &mi)) return TRUE;
-        for (auto& p : self->m_Parked)
-            if (EqualRect(&p.rect, &mi.rcMonitor)) return TRUE;
-        self->m_OpenMonitors.push_back(mi.rcMonitor);
+        for (auto& r : next->parked)
+            if (EqualRect(&r, &mi.rcMonitor)) return TRUE;
+        next->open.push_back(mi.rcMonitor);
         return TRUE;
-    }, (LPARAM)&ctx);
+    }, (LPARAM)&next);
+    AcquireSRWLockExclusive(&m_RectsLock);
+    std::swap(m_Rects, next); // the old vectors are freed after the lock is released
+    ReleaseSRWLockExclusive(&m_RectsLock);
 }
 
 const ParkedPanel* WindowGuard::ParkedAt(POINT pt) const
@@ -93,33 +96,49 @@ const ParkedPanel* WindowGuard::ParkedAt(POINT pt) const
     return nullptr;
 }
 
-POINT WindowGuard::NearestOpenPoint(POINT pt) const
+// True if pt is on a parked panel and there is somewhere else to go; `to` is then the nearest
+// point of an open monitor. Called from the mouse hook: a few rect tests under a shared lock.
+bool WindowGuard::KeepOff(POINT pt, POINT& to)
 {
-    POINT best = pt;
-    LONGLONG bestDist = LLONG_MAX;
-    for (auto& r : m_OpenMonitors)
+    bool parked = false;
+    AcquireSRWLockShared(&m_RectsLock);
+    if (!m_Rects.open.empty())
     {
-        POINT c{ std::clamp(pt.x, r.left, r.right - 1), std::clamp(pt.y, r.top, r.bottom - 1) };
-        LONGLONG d = (LONGLONG)(c.x - pt.x) * (c.x - pt.x) + (LONGLONG)(c.y - pt.y) * (c.y - pt.y);
-        if (d < bestDist)
+        for (auto& r : m_Rects.parked)
+            if (PtInRect(&r, pt))
+            {
+                parked = true;
+                break;
+            }
+    }
+    if (parked)
+    {
+        to = pt;
+        LONGLONG bestDist = LLONG_MAX;
+        for (auto& r : m_Rects.open)
         {
-            bestDist = d;
-            best = c;
+            POINT c{ std::clamp(pt.x, r.left, r.right - 1), std::clamp(pt.y, r.top, r.bottom - 1) };
+            LONGLONG d = (LONGLONG)(c.x - pt.x) * (c.x - pt.x) + (LONGLONG)(c.y - pt.y) * (c.y - pt.y);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                to = c;
+            }
         }
     }
-    return best;
+    ReleaseSRWLockShared(&m_RectsLock);
+    return parked;
 }
 
 LRESULT CALLBACK WindowGuard::MouseProc(int code, WPARAM wp, LPARAM lp)
 {
     WindowGuard* self = g_activeGuard;
-    if (self && code == HC_ACTION && wp == WM_MOUSEMOVE && !self->m_OpenMonitors.empty())
+    if (self && code == HC_ACTION && wp == WM_MOUSEMOVE)
     {
-        POINT pt = ((MSLLHOOKSTRUCT*)lp)->pt;
-        if (self->ParkedAt(pt))
+        // Swallow a move onto a parked panel and put the cursor at the nearest point of an open monitor.
+        POINT to;
+        if (self->KeepOff(((MSLLHOOKSTRUCT*)lp)->pt, to))
         {
-            // Swallow the move and put the cursor at the nearest point of an open monitor.
-            POINT to = self->NearestOpenPoint(pt);
             SetCursorPos(to.x, to.y);
             return 1;
         }
@@ -129,12 +148,11 @@ LRESULT CALLBACK WindowGuard::MouseProc(int code, WPARAM wp, LPARAM lp)
 
 // Moves application windows that ended up on a parked panel (hidden behind its compositor window)
 // to the panel's first split monitor. Async calls only: a hung application must not stall the
-// thread that also runs the mouse hook.
+// sweep, which also keeps the cursor's rects up to date.
 BOOL CALLBACK WindowGuard::SweepWindow(HWND hwnd, LPARAM lp)
 {
     auto* self = (WindowGuard*)lp;
-    // Cheap checks first: this runs for every top-level window twice a second, on the thread that
-    // also serves the mouse hook.
+    // Cheap checks first: this runs for every top-level window twice a second.
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
     RECT r;
     if (!GetWindowRect(hwnd, &r)) return TRUE;
@@ -177,36 +195,34 @@ BOOL CALLBACK WindowGuard::SweepWindow(HWND hwnd, LPARAM lp)
     return TRUE;
 }
 
-void WindowGuard::Run()
+void WindowGuard::HookLoop()
 {
     HHOOK hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, GetModuleHandleW(nullptr), 0);
     if (!hook) Log(L"warning: mouse guard not installed (%lu); the cursor can reach the parked panel", GetLastError());
-    ULONGLONG nextSweep = 0;
-    int sweeps = 0;
     while (!m_Quit)
     {
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 100, QS_ALLINPUT);
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-        if (GetTickCount64() >= nextSweep)
-        {
-            nextSweep = GetTickCount64() + 500;
-            RefreshRects(sweeps++ % 10 == 0); // split monitor rects every 5 s: a QueryDisplayConfig
-            for (auto it = m_Remaximize.begin(); it != m_Remaximize.end();)
-                it = IsWindow(*it) ? std::next(it) : m_Remaximize.erase(it);
-            for (auto it = m_MoveTries.begin(); it != m_MoveTries.end();)
-                it = IsWindow(it->first) ? std::next(it) : m_MoveTries.erase(it);
-            EnumWindows(SweepWindow, (LPARAM)this);
-        }
         // The hook only sees mouse input; programs can still place the cursor with SetCursorPos.
-        POINT cur;
-        if (!m_OpenMonitors.empty() && GetCursorPos(&cur) && ParkedAt(cur))
-        {
-            POINT to = NearestOpenPoint(cur);
-            SetCursorPos(to.x, to.y);
-        }
+        POINT cur, to;
+        if (GetCursorPos(&cur) && KeepOff(cur, to)) SetCursorPos(to.x, to.y);
     }
     if (hook) UnhookWindowsHookEx(hook);
+}
+
+void WindowGuard::SweepLoop()
+{
+    for (int sweeps = 0; !m_Quit; sweeps++)
+    {
+        RefreshRects(sweeps % 10 == 0); // split monitor rects every 5 s: a QueryDisplayConfig
+        for (auto it = m_Remaximize.begin(); it != m_Remaximize.end();)
+            it = IsWindow(*it) ? std::next(it) : m_Remaximize.erase(it);
+        for (auto it = m_MoveTries.begin(); it != m_MoveTries.end();)
+            it = IsWindow(it->first) ? std::next(it) : m_MoveTries.erase(it);
+        EnumWindows(SweepWindow, (LPARAM)this);
+        for (int i = 0; i < 5 && !m_Quit; i++) Sleep(100);
+    }
 }
 
 #pragma endregion

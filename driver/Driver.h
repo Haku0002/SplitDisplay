@@ -63,6 +63,10 @@ namespace SplitDisplay
         DXGI_FORMAT m_Format = DXGI_FORMAT_UNKNOWN;
         bool m_Ready = false;
         std::vector<RECT> m_Accum[SD_BUFFERS]; // dirty rects each slot is still missing
+        // Per-frame work lists, kept between frames so that publishing a frame allocates nothing
+        // once they have grown to the sizes in use.
+        std::vector<RECT> m_FrameDirty; // this frame's dirty rects, clipped to the surface
+        std::vector<RECT> m_RectFetch;  // receives a rect list too long for the stack buffer
         bool m_AccumFull[SD_BUFFERS] = { true, true, true };
     };
 
