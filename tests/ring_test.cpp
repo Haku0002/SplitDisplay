@@ -22,6 +22,24 @@ static int g_failures = 0;
 
 int main()
 {
+    {
+        const std::vector<RECT> video{{ 0, 0, 1280, 720 }};
+        std::vector<RECT> pending;
+        bool full = false;
+        for (int i = 0; i < 300; ++i) SdAccumulateDirty(pending, full, video);
+        CHECK(!full && pending.size() == 1);
+        SdAccumulateDirty(pending, full, {{ 1, 0, 1281, 720 }});
+        CHECK(!full && pending.size() == 2);
+        SdAccumulateDirty(pending, full, {{ 1, 0, 1281, 720 }, { 0, 0, 2, 2 }});
+        CHECK(!full && pending.size() == 4 && pending.back().bottom == 2);
+        pending.resize(256);
+        SdAccumulateDirty(pending, full, video);
+        CHECK(full && pending.size() == 256);
+        pending.clear();
+        SdAccumulateDirty(pending, full, video);
+        CHECK(full && pending.empty());
+    }
+
     // Exhaustive: for every reachable (latest, reader) pair a valid, distinct slot exists.
     for (long latest = -1; latest < SD_BUFFERS; latest++)
         for (long reader = -1; reader < SD_BUFFERS; reader++)

@@ -23,8 +23,7 @@ constexpr int kMaxTargetBuffers = 3;
 struct FrameSource
 {
     int index = 0;          // virtual monitor index
-    long long attachedKey = -1; // (driverEpoch, handleGeneration) of the handles we hold, -1 = none
-    long long seenKey = -1;     // last driver key we tried to attach to (even if that failed)
+    UINT64 seenKey = UINT64_MAX; // last ring tried, including failed opens
     winrt::com_ptr<ID3D11Texture2D> tex[SD_BUFFERS];
     winrt::com_ptr<ID3D11ShaderResourceView> srv[SD_BUFFERS];
     winrt::com_ptr<ID3D11Fence> fence;
@@ -33,7 +32,8 @@ struct FrameSource
     long long drawnSeq[kMaxTargetBuffers] = { -1, -1, -1 }; // what each back buffer shows: -1 unknown, 0 black, >0 that frame
     bool reserved = false;
 
-    bool Attached() const { return attachedKey >= 0; }
+    // The fence is opened last. A valid driver epoch can set bit 63 of the key.
+    bool Attached() const { return fence != nullptr; }
     void Drop();
     bool Refresh(ID3D11Device5* dev, SdShared* s, HANDLE driverProc);
     int Acquire(SdShared* s, UINT64& fenceValue); // ring buffer now reserved for reading, or -1
@@ -42,9 +42,9 @@ struct FrameSource
 
 // (driverEpoch, handleGeneration) packed so a restarted driver (generation counter reset)
 // can never compare equal to handles held from its previous incarnation.
-inline long long FrameRingKey(const SdShared* s, int index)
+inline UINT64 FrameRingKey(const SdShared* s, int index)
 {
-    return ((long long)(unsigned int)s->driverEpoch << 32) | (unsigned int)s->mon[index].handleGeneration;
+    return (UINT64(s->driverEpoch) << 32) | UINT32(s->mon[index].handleGeneration);
 }
 
 // True if any source has a new ring or a newer frame than last time DrawRegions looked.
@@ -69,15 +69,20 @@ private:
     winrt::com_ptr<ID3D11Buffer> m_Constants;
 };
 
+struct FrameCopies
+{
+    UINT64 wholeRegions = 0, partialRects = 0, blits = 0, regions = 0, pixels = 0;
+};
+
 // Copies the newest frame of every split monitor into its region of `dst` for back buffer
 // number `targetIndex`, skipping whatever that buffer already shows and copying only the
 // rects that changed since (see the journal in protocol.h). Black where a monitor has no
 // frame. The copies hold ring reservations until the caller releases them after its fence.
 // rotations[k] is the DISPLAYCONFIG_ROTATION of monitor k (0/1 = identity), or nullptr.
-// If `changed` is given, every rectangle of `dst` written in this pass is appended to it.
+// Optional counts cover writes from the input rings, excluding clears and final canvas copies.
 void DrawRegions(ID3D11Device5* dev, ID3D11DeviceContext4* ctx, SdShared* s, HANDLE driverProc, std::vector<FrameSource>& src,
     const std::vector<RECT>& regions, ID3D11Texture2D* dst, ID3D11RenderTargetView* rtv, UINT width, UINT height, int targetIndex,
-    StretchBlitter* blitter, const int* rotations, std::vector<RECT>* changed = nullptr);
+    StretchBlitter* blitter, const int* rotations, FrameCopies* copies = nullptr);
 
 // Arms one event per source on the next fence value the driver will signal, so a compositor
 // can sleep until a new frame finishes instead of polling. Each event is armed once per

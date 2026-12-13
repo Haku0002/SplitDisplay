@@ -17,7 +17,6 @@ void FrameSource::Drop()
     for (auto& t : tex) t = nullptr;
     for (auto& v : srv) v = nullptr;
     fence = nullptr;
-    attachedKey = -1;
     for (auto& d : drawnSeq) d = -1; // whatever the back buffers hold, it did not come from this ring
 }
 
@@ -53,7 +52,6 @@ bool FrameSource::Refresh(ID3D11Device5* dev, SdShared* s, HANDLE driverProc)
     }
     width = m.width;
     height = m.height;
-    attachedKey = ((long long)epoch << 32) | (unsigned int)g1;
     Log(L"mon%d: attached ring epoch=%08X gen=%ld %ux%u fmt=%u", index, epoch, g1, width, height, m.format);
     return true;
 }
@@ -180,18 +178,15 @@ void StretchBlitter::Blit(ID3D11DeviceContext4* ctx, ID3D11ShaderResourceView* s
 
 void DrawRegions(ID3D11Device5* dev, ID3D11DeviceContext4* ctx, SdShared* s, HANDLE driverProc, std::vector<FrameSource>& src,
     const std::vector<RECT>& regions, ID3D11Texture2D* dst, ID3D11RenderTargetView* rtv, UINT width, UINT height, int targetIndex,
-    StretchBlitter* blitter, const int* rotations, std::vector<RECT>* changed)
+    StretchBlitter* blitter, const int* rotations, FrameCopies* copies)
 {
-    auto note = [&](LONG l, LONG t, LONG r, LONG b) {
-        if (changed && r > l && b > t) changed->push_back({ l, t, r, b });
-    };
     const float black[4] = { 0, 0, 0, 1 };
     if (targetIndex < 0 || targetIndex >= kMaxTargetBuffers) targetIndex = 0;
     for (size_t k = 0; k < src.size(); k++)
     {
         auto& f = src[k];
         auto& m = s->mon[f.index];
-        long long key = FrameRingKey(s, f.index);
+        UINT64 key = FrameRingKey(s, f.index);
         if (f.seenKey != key)
         {
             f.seenKey = key;
@@ -215,7 +210,6 @@ void DrawRegions(ID3D11Device5* dev, ID3D11DeviceContext4* ctx, SdShared* s, HAN
             if (drawn != 0)
             {
                 ctx->ClearView(rtv, black, &area, 1);
-                note(rc.left, rc.top, rc.right, rc.bottom);
                 drawn = 0;
             }
             continue;
@@ -227,7 +221,6 @@ void DrawRegions(ID3D11Device5* dev, ID3D11DeviceContext4* ctx, SdShared* s, HAN
             if (drawn < 0) // buffer state unknown: show black rather than garbage
             {
                 ctx->ClearView(rtv, black, &area, 1);
-                note(rc.left, rc.top, rc.right, rc.bottom);
                 drawn = 0;
             }
             continue; // else keep the previous frame for this pass
@@ -243,7 +236,12 @@ void DrawRegions(ID3D11Device5* dev, ID3D11DeviceContext4* ctx, SdShared* s, HAN
         if (stretch && blitter && f.srv[idx])
         {
             blitter->Blit(ctx, f.srv[idx].get(), rtv, rc, rotation);
-            note(rc.left, rc.top, rc.right, rc.bottom);
+            if (copies)
+            {
+                copies->blits++;
+                copies->regions++;
+                copies->pixels += UINT64(rc.right - rc.left) * (rc.bottom - rc.top);
+            }
             drawn = seq;
             continue;
         }
@@ -288,14 +286,9 @@ void DrawRegions(ID3D11Device5* dev, ID3D11DeviceContext4* ctx, SdShared* s, HAN
         {
             // A buffer that never showed this monitor may hold a bigger previous layout's
             // pixels outside the copied box: black first, once.
-            if (drawn < 0)
-            {
-                ctx->ClearView(rtv, black, &area, 1);
-                note(rc.left, rc.top, rc.right, rc.bottom);
-            }
+            if (drawn < 0) ctx->ClearView(rtv, black, &area, 1);
             D3D11_BOX box{ 0, 0, 0, copyW, copyH, 1 };
             ctx->CopySubresourceRegion(dst, 0, (UINT)rc.left, (UINT)rc.top, 0, f.tex[idx].get(), 0, &box);
-            note(rc.left, rc.top, rc.left + (LONG)copyW, rc.top + (LONG)copyH);
         }
         else
         {
@@ -304,8 +297,14 @@ void DrawRegions(ID3D11Device5* dev, ID3D11DeviceContext4* ctx, SdShared* s, HAN
                 const SdRect& r = rects[i];
                 D3D11_BOX box{ (UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1 };
                 ctx->CopySubresourceRegion(dst, 0, (UINT)(rc.left + r.left), (UINT)(rc.top + r.top), 0, f.tex[idx].get(), 0, &box);
-                note(rc.left + r.left, rc.top + r.top, rc.left + r.right, rc.top + r.bottom);
             }
+        }
+        if (copies && (copyFull || rectCount))
+        {
+            copies->regions++;
+            if (copyFull) copies->wholeRegions++;
+            else copies->partialRects += rectCount;
+            copies->pixels += copyFull ? UINT64(copyW) * copyH : dirtyArea;
         }
         drawn = seq;
     }

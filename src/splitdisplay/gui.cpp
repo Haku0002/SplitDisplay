@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "autostart.h"
+#include "cursor_rate.h"
 #include "layout.h"
 #include "log.h"
 #include "names.h"
@@ -316,11 +317,10 @@ const Tip kTips[] = {
         L"Windows draws the cursor, whole frames are copied and frames wait for the display's refresh. Try it if the picture or the cursor "
         L"misbehaves.\nRestarts a running split." },
     { IDC_CURSOR_RATE, IDC_CURSOR_L,
-        L"How often a moving cursor is redrawn while nothing else on the display changes. Every redraw copies the whole display image, so "
-        L"a limit saves GPU work with a fast mouse; the cursor is then shown up to one interval later. Frames from applications are never "
-        L"delayed.\nChanging this restarts a running split." },
+        L"Automatic adapts to resolution, refresh rate and sustained redraw cost. A lower limit saves GPU work at the cost of cursor "
+        L"responsiveness. Application frames bypass the limit.\nChanging this restarts a running split." },
     { IDC_STATS, 0,
-        L"Window mode writes frame and present rates, the time from present to scanout and the copy time to splitdisplay.log.\nRestarts "
+        L"Window mode logs per-monitor frame rates, cursor redraws, copies, GPU samples and fence waits to splitdisplay.log.\nRestarts "
         L"a running split." },
     { IDC_TEST, 0, L"Splits for 30 seconds, then restores the displays by itself. Asks for administrator rights." },
     { IDC_REVERT, 0,
@@ -834,9 +834,7 @@ int ConfiguredMode()
     return _wcsicmp(mode.c_str(), L"exclusive") == 0 ? kModeExclusive : _wcsicmp(mode.c_str(), L"window") == 0 ? kModeWindow : kModeAuto;
 }
 
-// "Cursor updates" choices (cursor_rate): presents a second that carry only a cursor move, 0 for
-// no limit.
-const int kCursorRates[] = { 0, 1000, 500, 250 };
+const int kCursorRates[] = { kAutoCursorRate, 500, 250, 120, 1000, 0 };
 
 // The Advanced tab, and the statistics box of the Debug tab, from [SplitDisplay] in config.ini.
 // "Prevent tearing" (tearing=0), "Compatibility mode" (compat=1) and the cursor rate belong to
@@ -872,7 +870,7 @@ void UpdateAdvancedOptions()
     EnableWindow(Ctl(IDC_COMPAT), window && !g.busy);
     EnableWindow(Ctl(IDC_NO_TEARING), window && !compat && !g.busy);
 
-    int rate = std::max(0, ReadConfigInt(L"cursor_rate", kDefaultCursorRate));
+    int rate = ParseCursorRate(LoadConfigValue(L"cursor_rate"));
     g.cursorRates.assign(std::begin(kCursorRates), std::end(kCursorRates));
     if (std::find(g.cursorRates.begin(), g.cursorRates.end(), rate) == g.cursorRates.end()) g.cursorRates.push_back(rate); // typed into config.ini
     HWND rateBox = Ctl(IDC_CURSOR_RATE);
@@ -880,8 +878,13 @@ void UpdateAdvancedOptions()
     for (size_t i = 0; i < g.cursorRates.size(); i++)
     {
         int r = g.cursorRates[i];
-        std::wstring text = r ? L"Up to " + std::to_wstring(r) + L" times a second" : L"Every mouse report (no limit)";
-        if (r == kDefaultCursorRate) text += L" (default)";
+        std::wstring text;
+        if (r == kAutoCursorRate) text = L"Automatic (default)";
+        else if (r == 500) text = L"Low latency (500 per second)";
+        else if (r == 250) text = L"Balanced (250 per second)";
+        else if (r == 120) text = L"Power saving (120 per second)";
+        else if (r == 0) text = L"Every mouse report (no limit)";
+        else text = L"Up to " + std::to_wstring(r) + L" times a second";
         SendMessageW(rateBox, CB_ADDSTRING, 0, (LPARAM)text.c_str());
         if (r == rate) SendMessageW(rateBox, CB_SETCURSEL, i, 0);
     }
@@ -925,8 +928,10 @@ void OnMode()
 void OnCursorRate()
 {
     int sel = (int)SendMessageW(Ctl(IDC_CURSOR_RATE), CB_GETCURSEL, 0, 0);
-    if (sel < 0 || sel >= (int)g.cursorRates.size() || g.cursorRates[sel] == ReadConfigInt(L"cursor_rate", kDefaultCursorRate)) return;
-    SaveOption(L"cursor_rate", std::to_wstring(g.cursorRates[sel]).c_str());
+    if (sel < 0 || sel >= (int)g.cursorRates.size()) return;
+    int rate = g.cursorRates[sel];
+    if (rate == ParseCursorRate(LoadConfigValue(L"cursor_rate"))) return;
+    SaveOption(L"cursor_rate", rate == kAutoCursorRate ? L"auto" : std::to_wstring(rate).c_str());
 }
 
 #pragma region Layout editor

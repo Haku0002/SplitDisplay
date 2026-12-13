@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "cursor.h"
+#include "cursor_rate.h"
 #include "frames.h"
 #include "guard.h"
 #include "layout.h"
@@ -27,6 +28,7 @@
 #include "session.h"
 #include "shm.h"
 #include "topology.h"
+#include "window_stats.h"
 
 // Without display specialization (see SpecializedDisplaysLicensed) a panel cannot be taken off the
 // desktop and owned. Window mode leaves every panel on the desktop instead, parked diagonally off
@@ -235,7 +237,6 @@ Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadli
     CursorPainter painter;
     const bool hwCursor = !compat && cursors.Open() && painter.Init(dev.get());
     std::vector<BYTE> shapeBuf;
-    std::vector<LONG> cursorSeq(src.size(), -1);
     RECT cursorNow{};              // where the next present puts the cursor (empty: none)
     UINT cursorShapeShown = 0;
     bool cursorDirty = true;
@@ -248,7 +249,6 @@ Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadli
         {
             CursorSource::State st;
             if (!cursors.Read(src[k].index, st, &shapeBuf, painter.ShapeId())) continue;
-            cursorSeq[k] = st.seq;
             if (!shapeBuf.empty()) painter.SetShape(dev.get(), st.shapeId, st.type, st.width, st.height, st.pitch, shapeBuf.data());
             if (!st.active || !st.visible || !painter.HasShape()) continue;
             // Monitor pixels -> panel pixels; scaled modes are stretched to the region.
@@ -271,32 +271,29 @@ Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadli
     LARGE_INTEGER freq, t0, now{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
-    // A cursor move costs a copy of the whole canvas and a present, and Windows reports moves at
-    // the mouse's polling rate (1000 a second and more). A present that carries nothing but a cursor
-    // move therefore keeps a distance from the present before it. The newest position is always
-    // shown, at most that much later; frames from the split monitors are never held back. The wait
-    // needs a timer finer than the system tick, so without one there is no limit. Settings: "Cursor
-    // updates" (cursor_rate in config.ini: such presents a second, 0 for no limit).
-    const int cursorRate = std::clamp(ReadConfigInt(L"cursor_rate", kDefaultCursorRate), 0, 100000);
-    winrt::handle cursorTimer{ CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) };
-    const LONGLONG cursorGap = cursorTimer && cursorRate ? freq.QuadPart / cursorRate : 0;
-    if (hwCursor && cursorGap) Log(L"panel %u: drawing the hardware cursor, a move on its own up to %d times a second", panel.targetId, cursorRate);
-    else if (hwCursor) Log(L"panel %u: drawing the hardware cursor, every move at once", panel.targetId);
+    CursorPacer pacer(ParseCursorRate(LoadConfigValue(L"cursor_rate")), width, height, p.refreshMilliHz);
+    winrt::handle cursorTimer;
+    if (hwCursor && pacer.Rate())
+    {
+        cursorTimer.attach(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+        if (!cursorTimer) cursorTimer.attach(CreateWaitableTimerW(nullptr, FALSE, nullptr));
+    }
+    if (hwCursor) Log(L"panel %u: hardware cursor, %s cap=%d/s (0 unlimited)", panel.targetId,
+        pacer.Automatic() ? L"automatic" : L"fixed", pacer.Rate());
     LONGLONG lastPresentQpc = 0;
     UINT64 presents = 0, stalls = 0;
     UINT64 pendingFence = 0;
-    bool presented = false;
-    ULONGLONG nextCheck = 0, nextStats = 0;
-    std::vector<LONG64> statsSeq(src.size());
-    // Frame statistics go to the log every 10 s in test runs, and in any run with "Log frame
-    // statistics" ticked in the settings window (stats=1 in config.ini).
+    bool presented = false, measureCursor = false;
+    double cursorServiceMs = 0;
+    ULONGLONG nextCheck = 0;
     const bool stats = deadline || ReadConfigInt(L"stats", 0) != 0;
-    std::vector<LONGLONG> presentQpc(64); // statistics: when each present was issued
+    WindowStats metrics;
     ScanlineProbe scan;
-    UINT64 arrivalAt[11] = {}; // statistics: panel scanout position when frames arrive, in 10% steps + vblank
-    double presentMs = 0; // statistics: time spent copying + presenting
-    if (stats) scan.Open(GdiNameOfTarget(panel.adapter, panel.targetId), height);
-    UINT64 statsPresents = 0;
+    if (stats)
+    {
+        scan.Open(GdiNameOfTarget(panel.adapter, panel.targetId), height);
+        metrics.Start(dev.get(), shm.get(), src, GetTickCount64());
+    }
     Outcome outcome = Outcome::Stop;
 
     while (!ShouldExit())
@@ -316,6 +313,7 @@ Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadli
         if (GetTickCount64() >= nextCheck)
         {
             nextCheck = GetTickCount64() + 500;
+            pacer.Refresh(g_desiredMilliHz[p.index].load());
             RECT cur{};
             if (!where.Rect(cur))
             {
@@ -349,13 +347,27 @@ Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadli
         if (pendingFence && fence->GetCompletedValue() < pendingFence)
         {
             stalls++;
+            LARGE_INTEGER before{}, after{};
+            if (stats || measureCursor) QueryPerformanceCounter(&before);
             fence->SetEventOnCompletion(pendingFence, fenceEvent.get());
             WaitForSingleObject(fenceEvent.get(), 100);
+            if (stats || measureCursor)
+            {
+                QueryPerformanceCounter(&after);
+                double waitMs = (after.QuadPart - before.QuadPart) * 1000.0 / freq.QuadPart;
+                if (stats) metrics.Waited(waitMs);
+                if (measureCursor) cursorServiceMs += waitMs;
+            }
             // Still copying: the ring buffers it reads stay reserved, or the driver could overwrite them.
             if (fence->GetCompletedValue() < pendingFence) continue;
         }
         for (auto& s : src) s.Release(shm.get());
         pendingFence = 0;
+        if (measureCursor)
+        {
+            pacer.Observe(GetTickCount64(), cursorServiceMs);
+            measureCursor = false;
+        }
 
         // Windows turned the split monitors off; it blanks the panel itself, as it is a desktop monitor.
         if (!AnyVirtualSignal(shm.get(), p))
@@ -366,23 +378,22 @@ Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadli
             continue;
         }
 
-        // Present as soon as a split monitor frame arrives, with sync interval 0 on a swap chain that
-        // does not allow tearing: the flip still waits for the vblank, but a newer present replaces one
-        // that is still waiting. So every vblank shows the newest frame that made it in time, whatever
-        // the phase between the split monitors and the panel, and nothing queues up behind a late frame.
+        // Content always bypasses cursor pacing, including when the cursor timer is armed.
         bool content = !presented || FramesChanged(shm.get(), src);
         if (readCursor()) cursorDirty = true;
         LARGE_INTEGER tArrive;
         QueryPerformanceCounter(&tArrive);
         // > 0: a cursor move on its own, still too close to the last present (QPC ticks to go).
-        LONGLONG cursorHold = !content && cursorDirty ? lastPresentQpc + cursorGap - tArrive.QuadPart : 0;
+        LONGLONG cursorHold = pacer.Hold(content, cursorDirty, lastPresentQpc, tArrive.QuadPart, freq.QuadPart);
         bool ready = content || (cursorDirty && cursorHold <= 0);
         if (ready)
         {
             if (stats)
             {
                 int at = scan.Percent();
-                if (at >= 0) arrivalAt[at / 10]++;
+                if (at >= 0) metrics.arrivalAt[at / 10]++;
+                QueryPerformanceCounter(&tArrive);
+                metrics.BeginDraw(ctx.get(), GetTickCount64());
             }
             // Bring the canvas up to date with the split monitors (only the regions and rects that
             // changed), copy it whole to the back buffer, and draw the cursor on top. The cursor never
@@ -392,24 +403,29 @@ Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadli
                 int rotations[SD_MAX_MONITORS] = {};
                 for (size_t k2 = 0; k2 < src.size() && p.first + k2 < SD_MAX_MONITORS; k2++) rotations[k2] = g_rotations[p.first + k2].load();
                 DrawRegions(dev.get(), ctx.get(), shm.get(), driverProc.get(), src, p.regions, canvas.get(), canvasRtv.get(), width, height,
-                    0, blitterOk ? &blitter : nullptr, rotations);
+                    0, blitterOk ? &blitter : nullptr, rotations, stats ? &metrics.copies : nullptr);
             }
             ctx->CopyResource(back.get(), canvas.get());
             RECT clip{ 0, 0, (LONG)width, (LONG)height };
             if (!IsRectEmpty(&cursorNow)) painter.Draw(ctx.get(), backRtv.get(), cursorNow.left, cursorNow.top, clip);
             cursorDirty = false;
 
+            if (stats) metrics.EndDraw(ctx.get());
             ctx->Signal(fence.get(), ++fenceValue);
             pendingFence = fenceValue;
             LARGE_INTEGER presentAt;
             QueryPerformanceCounter(&presentAt);
             lastPresentQpc = presentAt.QuadPart;
             HRESULT hr = swap->Present(0, tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
-            LARGE_INTEGER tDone;
-            QueryPerformanceCounter(&tDone);
-            presentMs += (tDone.QuadPart - tArrive.QuadPart) * 1000.0 / freq.QuadPart;
-            UINT presentId = 0;
-            if (stats && SUCCEEDED(swap->GetLastPresentCount(&presentId))) presentQpc[presentId % presentQpc.size()] = presentAt.QuadPart;
+            measureCursor = !content && hwCursor && pacer.Automatic();
+            if (stats || measureCursor)
+            {
+                LARGE_INTEGER tDone;
+                QueryPerformanceCounter(&tDone);
+                double submitMs = (tDone.QuadPart - tArrive.QuadPart) * 1000.0 / freq.QuadPart;
+                if (measureCursor) cursorServiceMs = submitMs;
+                if (stats) metrics.Submitted(content, submitMs);
+            }
             if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
             {
                 Log(L"panel %u: GPU device lost (0x%08X)", panel.targetId, (UINT)hr);
@@ -427,13 +443,16 @@ Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadli
             // the frames are checked again afterwards, as one may have completed just before arming.
             HANDLE wake[SD_MAX_MONITORS * 2 + 1];
             DWORD n = waiter.Build(src, wake, SD_MAX_MONITORS);
+            DWORD timeout = 100;
             if (cursorHold > 0)
             {
                 // A cursor move is waiting for its turn: sleep through further moves until then.
                 LARGE_INTEGER due;
                 due.QuadPart = -std::max<LONGLONG>(1, cursorHold * 10000000 / freq.QuadPart); // relative, 100 ns units
-                SetWaitableTimer(cursorTimer.get(), &due, 0, nullptr, nullptr, FALSE);
-                wake[n++] = cursorTimer.get();
+                if (cursorTimer && SetWaitableTimer(cursorTimer.get(), &due, 0, nullptr, nullptr, FALSE))
+                    wake[n++] = cursorTimer.get();
+                else
+                    timeout = (DWORD)std::clamp<LONGLONG>((cursorHold * 1000 + freq.QuadPart - 1) / freq.QuadPart, 1, 100);
             }
             else if (hwCursor)
             {
@@ -444,39 +463,11 @@ Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadli
             if (FramesChanged(shm.get(), src)) continue;
             // The events wake us the moment a frame lands; the timeout is only a safety
             // net (deadline and panel checks below), so it can be long and idle-cheap.
-            if (n) WaitForMultipleObjects(n, wake, FALSE, 100);
-            else Sleep(2);
+            if (n) WaitForMultipleObjects(n, wake, FALSE, timeout);
+            else Sleep(std::min<DWORD>(2, timeout));
         }
 
-        // The frame rates every 10 s: split monitor frames in, presents out.
-        if (stats && GetTickCount64() >= nextStats)
-        {
-            LONG64 busiest = 0;
-            for (size_t k = 0; k < src.size(); k++)
-            {
-                LONG64 seq = shm->mon[src[k].index].frameSeq;
-                busiest = std::max(busiest, seq - statsSeq[k]);
-                statsSeq[k] = seq;
-            }
-            // Present -> start of scanout of the last present the display reports.
-            double toScreenMs = -1;
-            DXGI_FRAME_STATISTICS fs{};
-            if (SUCCEEDED(swap->GetFrameStatistics(&fs)) && fs.SyncQPCTime.QuadPart && presentQpc[fs.PresentCount % presentQpc.size()])
-                toScreenMs = (fs.SyncQPCTime.QuadPart - presentQpc[fs.PresentCount % presentQpc.size()]) * 1000.0 / freq.QuadPart;
-            if (nextStats)
-            {
-                wchar_t hist[160] = {};
-                for (int b = 0; b < 11; b++)
-                    swprintf_s(hist + wcslen(hist), 160 - wcslen(hist), L" %llu", arrivalAt[b]);
-                UINT64 n = std::max<UINT64>(1, presents - statsPresents);
-                Log(L"panel %u: busiest split monitor %.1f frames/s, %.1f presents/s, present->scanout %.1f ms, copy+present %.2f ms, presents at scanout 0-10%%..90-100%%,vblank:%s",
-                    panel.targetId, busiest / 10.0, (presents - statsPresents) / 10.0, toScreenMs, presentMs / n, hist);
-            }
-            memset(arrivalAt, 0, sizeof(arrivalAt));
-            presentMs = 0;
-            statsPresents = presents;
-            nextStats = GetTickCount64() + 10000;
-        }
+        if (stats) metrics.ReportIfDue(panel.targetId, hwCursor ? pacer.Rate() : 0, shm.get(), src, ctx.get(), GetTickCount64());
 
         if (deadline && GetTickCount64() >= deadline) break;
     }

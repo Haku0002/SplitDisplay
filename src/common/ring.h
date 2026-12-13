@@ -29,6 +29,22 @@
 // reader would tear the copy in flight. With SD_BUFFERS >= 3 one slot always remains.
 
 #include "protocol.h"
+#include <vector>
+
+// The producer copies from the newest surface. Repeating the same pending
+// rectangle would count its area twice and can turn a partial copy into a full one.
+inline void SdAccumulateDirty(std::vector<RECT>& pending, bool& full, const std::vector<RECT>& changes)
+{
+    if (full) return;
+    if (changes.size() == 1 && !pending.empty())
+    {
+        const RECT& a = pending.back();
+        const RECT& b = changes.front();
+        if (a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom) return;
+    }
+    if (pending.size() + changes.size() > 256) full = true;
+    else pending.insert(pending.end(), changes.begin(), changes.end());
+}
 
 // Returns the slot the producer may write next, or -1 if the inputs are out of range
 // (shared memory is writable by other processes; never trust it blindly).

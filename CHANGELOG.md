@@ -1,9 +1,37 @@
 # SplitDisplay changelog
 
 Releases 0.4.1 - 0.5.0 were short-lived fix-up builds and have been withdrawn; their entries are kept below.
+Release 0.6.0 was replaced by 0.6.1 on the day it came out and its downloads were removed; its entry is kept too.
 
-## Unreleased
+## 0.6.1
 
+A fix for a black picture after weeks of uptime, less copying in the driver and for the cursor, and the first
+release under the GPL. Checked with the unit tests, a replay of the driver's dirty-rectangle bookkeeping,
+offscreen runs of the compositor code on two GPUs (RTX 5090, AMD integrated graphics) and a split on hardware in
+window mode (2560x1440 at 120 Hz in two columns): captures of the panel and of the split monitors showed the same
+picture, also after an area had changed frame after frame. With the mouse reporting 1000 positions a second
+there, the automatic cursor limit stayed at 500 and 393 cursor-only redraws a second went out; the cursor was drawn
+at its position and left no trail.
+
+- Fixed: the split monitors could stay black when the driver started on a PC that had been up for between about
+  25 and 50 days (the pattern repeats every 50 days). The driver's start-up number (its epoch, derived from the
+  uptime) then has its top bit set, and the compositor read the ring key built from it as negative, which meant
+  "not attached". An open frame ring is now recognized by its fence, and the key is unsigned.
+- Driver: an area that changes on consecutive frames (a video, an animation) is no longer listed once per frame
+  for each ring buffer. The repeats counted its area several times, which crossed the "copy the whole frame
+  instead" threshold: with a 1280x720 area changing on a 1920x1080 split monitor, every frame was copied whole.
+  Replaying that case through the old and the new bookkeeping, the driver copies 55 % fewer pixels (5 % fewer for
+  small scattered changes, the same when the whole frame changes), with identical pictures.
+- Window mode: *Cursor updates* is *Automatic* by default; it was a fixed 500 a second. The limit for redraws
+  that only move the cursor starts at 500 a second, or at 250 on panels with at least twice the pixels of
+  1920x1080 that run at up to 120 Hz. While such redraws stay expensive (submitting one and waiting for the GPU
+  takes more than a quarter of the interval) the limit goes down, to 120 at the lowest (250 above 120 Hz), and it
+  comes back up once they are cheap again. A limit chosen earlier, in the settings window or as `cursor_rate=` in
+  config.ini, still applies: *Low latency (500 per second)* is the 0.6.0 behaviour, *Power saving (120 per
+  second)* is new. Frames from the split monitors are never held back.
+- Frame statistics in the log (`stats=1`): cursor-only and content presents are counted apart, with the frame
+  rate of each split monitor, the copies from the frame rings, and p50 / p95 / p99 of CPU submission, sampled GPU
+  time and fence waits. The present-to-scanout estimate is gone; it could report negative latency.
 - License: SplitDisplay is now under the GNU General Public License, version 3 (GPL-3.0-only); it was MIT. The
   driver stays outside the GPL: it is derived from Microsoft's IddSampleDriver sample and so is under the
   Microsoft Public License, like that sample. The notices used to call the sample MIT, which was wrong; they are

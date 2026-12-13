@@ -524,7 +524,7 @@ static bool RunSession(std::vector<PanelSession>& ps, ULONGLONG deadline)
     // means the sequence or the ring changed, not that it grew: a 0.4.1 driver restarts the
     // count whenever it recreates a ring, which made a strict "greater than" wait forever.
     LONG64 base[SD_MAX_MONITORS];
-    long long baseKey[SD_MAX_MONITORS];
+    UINT64 baseKey[SD_MAX_MONITORS];
     for (int i = 0; i < SD_MAX_MONITORS; i++)
     {
         base[i] = (LONG64)SdReadI64(&shm->mon[i].frameSeq);

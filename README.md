@@ -97,9 +97,10 @@ There SplitDisplay switches to **window mode** automatically:
   panel in about 1 ms instead of one refresh, and the cursor in about 2 ms instead of 10. Fast motion can show tear
   lines; *Prevent tearing* on the Advanced tab of the settings window trades that for one frame of latency.
 - The mouse cursor is drawn by the compositor (the driver takes it over from Windows), including inverting cursors
-  such as the text beam. A cursor move on its own is shown at most 500 times a second by default; *Cursor updates*
-  on the Advanced tab changes that. *Compatibility mode* on the same tab turns all of this off and behaves like
-  0.4.3 (Windows draws the cursor into the frames, whole frames are copied, presents wait for vblank).
+  such as the text beam. *Cursor updates* on the Advanced tab limits redraws that only move the cursor; by default
+  the limit follows the panel and what such a redraw costs. *Compatibility mode* on the same tab turns all of this
+  off and behaves like 0.4.3 (Windows draws the cursor into the frames, whole frames are copied, presents wait for
+  vblank).
 - A guard keeps the cursor off the parked panel (a low-level mouse hook plus a position check) and moves application
   windows that end up there back to the panel's first split monitor.
 - While Windows shows another desktop, the split is undone and every display is handed back whole; it returns a
@@ -192,11 +193,19 @@ release is out), *Install now* / *Reinstall* and *Uninstall*.
 
 - **Display method**: automatic, exclusive mode or [window mode](#window-mode-windows-home-and-pro-experimental).
 - **Prevent tearing** and **Compatibility mode**, for window mode.
-- **Cursor updates**, for window mode: how often a cursor move on its own is put on the display. Every mouse report,
-  or up to 1000, 500 (the default) or 250 times a second.
+- **Cursor updates** limits redraws caused solely by the cursor in window mode. *Automatic* starts at 250 per
+  second on panels with at least twice the pixels of 1080p running at up to 120 Hz, otherwise 500. Sustained
+  submission and fence wait costs can lower the cap to 120 (250 above 120 Hz). Recovery takes longer to avoid
+  frequent changes. Application frames bypass the cap. To fix the limit yourself, choose 120, 250, 500, 1000
+  or every mouse report. Lower limits save work at the cost of cursor responsiveness.
 
 **Debug** tab: the folder with the logs and `config.ini`, *Log frame statistics every 10 seconds*, *Split for 30
 seconds* (a test run that restores the displays by itself) and *Restore displays*.
+
+Window-mode statistics include each split monitor's frame rate, content and cursor-only presents, grouped updates
+and ring-to-canvas copy counts. Pixel totals count copied areas, including overlaps. Timing lines show p50/p95/p99
+for CPU submission including Present, sampled GPU work before Present and fence waits. Times can overlap. Missing
+samples appear as n/a. These measurements do not include the time it takes the display to show a pixel.
 
 Closing the window leaves a tray icon with the split state, start/stop and *Exit*; the window follows the Windows
 light/dark theme.
@@ -228,8 +237,8 @@ taller-than-wide display (or the only display) is picked automatically. A layout
 half split into two. When the panel resolution differs, sizes are applied proportionally.
 
 The `[SplitDisplay]` section holds what the Advanced and Debug tabs set: `mode` (`auto`, `exclusive` or `window`),
-`tearing` (`0` prevents tearing), `compat` (`1` is compatibility mode), `cursor_rate` (presents a second that carry
-only a cursor move; `0` for no limit, default `500`) and `stats` (`1` writes frame statistics to the log).
+`tearing` (`0` prevents tearing), `compat` (`1` is compatibility mode), `cursor_rate` (`auto` or omitted for automatic,
+`0` for no limit, a positive integer for a fixed limit) and `stats` (`1` writes frame statistics to the log).
 
 A display selected by name only is split if exactly one connected monitor matches; it is then remembered by device
 path. A foldable panel connected over DP appears as two different monitors and is left alone.

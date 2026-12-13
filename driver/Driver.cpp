@@ -555,11 +555,7 @@ void FrameRing::Publish(ID3D11Texture2D* Source, IDDCX_SWAPCHAIN SwapChain, cons
     for (int i = 0; i < SD_BUFFERS; i++)
     {
         if (full) m_AccumFull[i] = true;
-        else if (!m_AccumFull[i])
-        {
-            m_Accum[i].insert(m_Accum[i].end(), frameDirty.begin(), frameDirty.end());
-            if (m_Accum[i].size() > 256) m_AccumFull[i] = true; // a full copy beats hundreds of small ones
-        }
+        else SdAccumulateDirty(m_Accum[i], m_AccumFull[i], frameDirty);
     }
 
     auto& m = g_Shm->mon[m_Index];

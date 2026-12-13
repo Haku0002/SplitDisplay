@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 # Single source of truth for the version: the generated manifest, the VERSIONINFO resource,
 # the settings window and scripts/make-release.ps1 all read it from here.
-project(SplitDisplay VERSION 0.6.0 LANGUAGES CXX)
+project(SplitDisplay VERSION 0.6.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -78,6 +78,7 @@ add_executable(splitdisplay
     src/splitdisplay/main.cpp src/splitdisplay/session.cpp src/splitdisplay/composite.cpp src/splitdisplay/composite_window.cpp
     src/splitdisplay/revert.cpp src/splitdisplay/topology.cpp src/splitdisplay/gui.cpp src/splitdisplay/autostart.cpp
     src/splitdisplay/guard.cpp src/splitdisplay/frames.cpp src/splitdisplay/updater.cpp src/splitdisplay/cursor.cpp
+    src/splitdisplay/window_stats.cpp
     src/splitdisplay/splitdisplay.rc ${CMAKE_BINARY_DIR}/generated/splitdisplay.manifest)
 target_include_directories(splitdisplay PRIVATE ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(splitdisplay PRIVATE sdcommon comctl32 shcore taskschd secur32 comsuppw oleaut32 shell32 dwmapi slc wtsapi32 dbghelp uxtheme d3dcompiler avrt winhttp version)
@@ -106,6 +107,11 @@ add_test(NAME layout_test COMMAND layout_test)
 add_executable(ring_test tests/ring_test.cpp)
 target_include_directories(ring_test PRIVATE src/common)
 add_test(NAME ring_test COMMAND ring_test)
+
+add_executable(window_test tests/window_test.cpp src/splitdisplay/window_stats.cpp)
+target_include_directories(window_test PRIVATE src/common src/splitdisplay)
+target_link_libraries(window_test PRIVATE windowsapp)
+add_test(NAME window_test COMMAND window_test)
 
 add_executable(placement_test tests/placement_test.cpp)
 target_include_directories(placement_test PRIVATE src/common)
