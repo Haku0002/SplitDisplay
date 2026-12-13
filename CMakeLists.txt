@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 # Single source of truth for the version: the generated manifest, the VERSIONINFO resource,
 # the settings window and scripts/make-release.ps1 all read it from here.
-project(SplitDisplay VERSION 0.5.1 LANGUAGES CXX)
+project(SplitDisplay VERSION 0.5.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -105,3 +105,7 @@ add_test(NAME layout_test COMMAND layout_test)
 add_executable(ring_test tests/ring_test.cpp)
 target_include_directories(ring_test PRIVATE src/common)
 add_test(NAME ring_test COMMAND ring_test)
+
+add_executable(placement_test tests/placement_test.cpp)
+target_include_directories(placement_test PRIVATE src/common)
+add_test(NAME placement_test COMMAND placement_test)

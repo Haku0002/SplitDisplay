@@ -81,6 +81,8 @@ enum : int
     IDC_LAYOUT_DISCARD,
     IDC_REFRESH_L,
     IDC_REFRESH,
+    IDC_PRIMARY_L,
+    IDC_PRIMARY,
 };
 
 constexpr UINT WM_APP_BUSY_DONE = WM_APP + 1;
@@ -207,6 +209,8 @@ const Item kItems[] = {
     { IDC_LAYOUT_DISCARD, WC_BUTTON, L"Discard changes", BS_PUSHBUTTON | WS_TABSTOP, 716, 472, 168, 26, 0 },
     { IDC_REFRESH_L, WC_STATIC, L"Refresh rate", SS_LEFT, 716, 504, 168, 20, 1 },
     { IDC_REFRESH, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 716, 526, 168, 200, 0 },
+    { IDC_PRIMARY_L, WC_STATIC, L"Main display", SS_LEFT, 716, 556, 168, 20, 1 },
+    { IDC_PRIMARY, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 716, 578, 168, 200, 0 },
 };
 constexpr int kClientW = 900, kClientH = 612;
 
@@ -533,6 +537,7 @@ void PaintMap(HWND canvas, HDC dc)
 
 void LoadDraftFromConfig();
 void UpdateRefreshControl();
+void UpdatePrimaryControl();
 
 void UpdatePick()
 {
@@ -730,6 +735,7 @@ void LoadDraftFromConfig()
     SendMessageW(Ctl(IDC_PRESET), CB_SETCURSEL, 0, 0);
     LayoutChanged();
     UpdateRefreshControl();
+    UpdatePrimaryControl();
 }
 
 struct CanvasMap
@@ -1087,6 +1093,56 @@ void OnRefreshRate()
     UpdateStatus(true);
 }
 
+// Fills the main-display box for the picked display: one of its split monitors can be the
+// Windows primary display (where the taskbar's clock and notifications are). A panel setting
+// like the refresh rate; the compositor updates it too when the primary is changed in Windows
+// Settings, so the box is kept in step with config.ini.
+void UpdatePrimaryControl()
+{
+    HWND box = Ctl(IDC_PRIMARY);
+    if (SendMessageW(box, CB_GETDROPPEDSTATE, 0, 0)) return; // not while the list is open
+    const MapItem* m = PickedItem();
+    int idx = m ? ConfigIndex(g.panels, m->target) : -1;
+    int regions = 0;
+    if (idx >= 0)
+    {
+        LayoutNode n;
+        regions = CountRegions(ParseLayout(g.panels[idx].layout, n) ? n : DefaultLayout(g.panelW, g.panelH));
+    }
+    int count = idx >= 0 ? regions + 1 : 0;
+    if ((int)SendMessageW(box, CB_GETCOUNT, 0, 0) != count)
+    {
+        SendMessageW(box, CB_RESETCONTENT, 0, 0);
+        if (count) SendMessageW(box, CB_ADDSTRING, 0, (LPARAM)L"Chosen by Windows");
+        for (int i = 1; i <= regions; i++) SendMessageW(box, CB_ADDSTRING, 0, (LPARAM)(L"Split " + std::to_wstring(i)).c_str());
+    }
+    int want = idx < 0 ? -1 : g.panels[idx].primary >= 1 && g.panels[idx].primary <= regions ? g.panels[idx].primary : 0;
+    if ((int)SendMessageW(box, CB_GETCURSEL, 0, 0) != want) SendMessageW(box, CB_SETCURSEL, (WPARAM)want, 0);
+    EnableWindow(box, idx >= 0 && !g.busy);
+}
+
+void OnPrimaryPiece()
+{
+    const MapItem* m = PickedItem();
+    int sel = (int)SendMessageW(Ctl(IDC_PRIMARY), CB_GETCURSEL, 0, 0);
+    if (!m || sel < 0) return;
+    auto panels = LoadPanels();
+    int idx = ConfigIndex(panels, m->target);
+    if (idx < 0 || panels[idx].primary == sel) return;
+    for (auto& c : panels) c.primary = 0; // a desktop has one primary display
+    panels[idx].primary = sel;
+    if (!SavePanels(panels))
+    {
+        MessageBoxW(g.wnd, L"Could not save config.ini. Check write access to the SplitDisplay folder under ProgramData.", L"SplitDisplay", MB_ICONERROR);
+    }
+    else
+    {
+        Log(L"gui: main display of '%s' set to %s", m->target.friendlyName.c_str(), sel ? (L"split monitor " + std::to_wstring(sel)).c_str() : L"Windows' choice");
+        RestartIfRunning(); // the desktop is arranged when a session starts
+    }
+    UpdateStatus(true);
+}
+
 #pragma endregion
 
 void UpdateTrayTip();
@@ -1153,6 +1209,7 @@ void UpdateStatus(bool rebuildMap)
     // timer only needs state text, so the map follows display-change events and a slow
     // background tick instead of every status refresh.
     if (rebuildMap) RefreshMap();
+    UpdatePrimaryControl();
     UpdateLayoutControls();
     UpdateTrayTip();
 }
@@ -1411,6 +1468,7 @@ void OnApplyLayout()
         idx = (int)panels.size() - 1;
     }
     panels[idx].layout = g.applied;
+    if (panels[idx].primary > CountRegions(g.draft)) panels[idx].primary = 0; // that split monitor is gone
     if (!SavePanels(panels))
     {
         MessageBoxW(g.wnd, L"Could not save config.ini. Check write access to the SplitDisplay folder under ProgramData.", L"SplitDisplay", MB_ICONERROR);
@@ -1699,6 +1757,9 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         case IDC_REFRESH:
             if (HIWORD(wp) == CBN_SELCHANGE) OnRefreshRate();
+            break;
+        case IDC_PRIMARY:
+            if (HIWORD(wp) == CBN_SELCHANGE) OnPrimaryPiece();
             break;
         case IDM_TRAY_OPEN: ShowSettingsWindow(); break;
         case IDM_TRAY_START: SendMessageW(Ctl(IDC_START), BM_CLICK, 0, 0); break;

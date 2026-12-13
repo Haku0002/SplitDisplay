@@ -166,6 +166,9 @@ Start `splitdisplay.exe` without arguments (the installer opens it for you) to g
 - **Start / Stop split** and **Start automatically when I sign in**. Closing the window leaves a tray icon with the
   split state, start/stop and *Exit*; the window follows the Windows light/dark theme. Per-region display scaling
   set in Windows Settings is remembered, and the *Refresh rate* box switches the whole display like Settings does.
+- **Main display**: which split monitor of the picked display is the Windows primary display (taskbar clock,
+  notifications, sign-in prompts). *Chosen by Windows* leaves it alone. Making a split monitor the primary one in
+  Windows Settings works too and is remembered.
 - **Layout editor**: a live preview of the display picked on the map. Edits are a draft until you press *Apply
   layout*, which saves that display's layout (adding it to the split if needed) and restarts a running split.
   - *Presets*: top/bottom, left/right, 2 x 2, top + bottom halved, three rows, three columns.
@@ -195,7 +198,8 @@ the panel.
 Logs are written to `%ProgramData%\SplitDisplay\`.
 
 Settings live in `%ProgramData%\SplitDisplay\config.ini`, one `[PanelN]` section per split display: `id` (the
-monitor's device path), `name` (used as a case-insensitive fallback) and `layout`. With nothing selected, the only
+monitor's device path), `name` (used as a case-insensitive fallback), `layout` and `primary` (the number of the
+split monitor that is the Windows primary display, `0` to leave that to Windows). With nothing selected, the only
 taller-than-wide display (or the only display) is picked automatically. A layout is a cut tree in panel pixels, `L` for one monitor, `R(size:node,...)` for rows and
 `C(size:node,...)` for columns. For example, `R(1440:L,1440:C(1280:L,1280:L))` is a full-width top half and a bottom
 half split into two. When the panel resolution differs, sizes are applied proportionally.

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "log.h"
+#include "placement.h"
 
 // Undocumented DisplayConfig packets used by Settings > Display > Scale (see e.g. the SetDPI tool).
 // Values are relative steps from the recommended scale.
@@ -181,18 +182,20 @@ bool ArrangeMonitors(const std::vector<RECT>& regions, const std::vector<PlacedD
     return false; // verify on the next call
 }
 
-bool KeepGroupAligned(UINT first, const std::vector<RECT>& regions)
+bool KeepGroupAligned(UINT first, const std::vector<RECT>& regions, const ParkedTarget* parked)
 {
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
     if (regions.empty() || !QueryActive(paths, modes)) return false;
 
     std::vector<DISPLAYCONFIG_SOURCE_MODE*> slot(regions.size(), nullptr);
+    DISPLAYCONFIG_SOURCE_MODE* panel = nullptr;
     for (auto& p : paths)
     {
         if (p.sourceInfo.modeInfoIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || p.sourceInfo.modeInfoIdx >= modes.size()) continue;
         auto& mi = modes[p.sourceInfo.modeInfoIdx];
         if (mi.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+        if (parked && IsTarget(p, parked->adapter, parked->targetId)) panel = &mi.sourceMode;
         auto n = TargetName(p);
         for (size_t i = 0; i < regions.size(); i++)
             if (n == L"Split " + std::to_wstring(first + i + 1)) slot[i] = &mi.sourceMode;
@@ -200,18 +203,22 @@ bool KeepGroupAligned(UINT first, const std::vector<RECT>& regions)
     for (auto* s : slot)
         if (!s) return false; // e.g. a monitor switched off with Win+P: nothing to glue
 
-    // The group's first monitor is the anchor, so the whole group can still be moved around.
-    LONG ox = slot[0]->position.x - regions[0].left, oy = slot[0]->position.y - regions[0].top;
-    bool aligned = true;
-    for (size_t i = 0; i < regions.size(); i++)
-        if (slot[i]->position.x != ox + regions[i].left || slot[i]->position.y != oy + regions[i].top) aligned = false;
-    if (aligned) return false;
+    std::vector<POINT> now;
+    for (auto* s : slot) now.push_back({ s->position.x, s->position.y });
+    POINT origin = GroupOrigin(regions, now);
+    if (GroupAligned(regions, now, origin)) return false;
 
     std::wstring was;
     for (size_t i = 0; i < regions.size(); i++)
     {
-        was += L" (" + std::to_wstring(slot[i]->position.x) + L"," + std::to_wstring(slot[i]->position.y) + L")";
-        slot[i]->position = { ox + regions[i].left, oy + regions[i].top };
+        was += L" (" + std::to_wstring(now[i].x) + L"," + std::to_wstring(now[i].y) + L")";
+        POINT want = MemberPosition(regions, origin, i);
+        slot[i]->position = { want.x, want.y };
+    }
+    if (panel)
+    {
+        was += L", panel (" + std::to_wstring(panel->position.x) + L"," + std::to_wstring(panel->position.y) + L")";
+        panel->position = { origin.x + parked->offset.x, origin.y + parked->offset.y };
     }
     LONG r = SetDisplayConfig((UINT32)paths.size(), paths.data(), (UINT32)modes.size(), modes.data(),
         SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);

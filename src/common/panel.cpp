@@ -189,6 +189,7 @@ std::vector<PanelConfig> LoadPanels()
                 at = comma + 1;
             }
         }
+        c.primary = _wtoi(ReadIni(sec.c_str(), L"primary").c_str());
         if (!c.id.empty() || !c.name.empty()) out.push_back(c);
     }
     if (count == 0)
@@ -225,6 +226,7 @@ bool SavePanels(const std::vector<PanelConfig>& panels)
         std::wstring scales;
         for (int s : c.scales) scales += (scales.empty() ? L"" : L",") + std::to_wstring(s);
         WritePrivateProfileStringW(sec.c_str(), L"scales", scales.c_str(), path);
+        WritePrivateProfileStringW(sec.c_str(), L"primary", std::to_wstring(c.primary).c_str(), path);
     }
     // The count goes last: even on the in-place fallback path a concurrent reader sees the
     // old count with complete old sections, never the new count with missing ones.
@@ -273,6 +275,7 @@ void ParsePanelOption(int& argc, wchar_t** argv)
                 g_override[0].layout = c.layout;
                 g_override[0].refreshMilliHz = c.refreshMilliHz;
                 g_override[0].scales = c.scales;
+                g_override[0].primary = c.primary;
             }
         }
         g_hasOverride = true;

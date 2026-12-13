@@ -58,6 +58,7 @@
 #include "layout.h"
 #include "log.h"
 #include "names.h"
+#include "placement.h"
 #include "panel.h"
 #include "shm.h"
 #include "updater.h"
@@ -220,6 +221,7 @@ struct PanelSession
     std::vector<int> scales;   // per-region scale actually in effect (persisted on user change)
     int refreshMilliHz = 0;    // milli-Hz for the panel and all of its split monitors (session start)
     std::vector<int> rates;    // rates the panel supports in milli-Hz (offered on the split monitors)
+    POINT parkOffset{};        // window mode: the parked panel's position relative to the panel's corner in the split
 };
 
 static void WriteRuntime(const std::vector<PanelSession>& ps)
@@ -1022,6 +1024,31 @@ static LRESULT CALLBACK CompositorWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// How far Windows may nudge a parked panel that still counts as parked. It shifts displays that
+// touch at a corner by a pixel when it re-lays out the desktop (seen after a primary-display
+// change in Settings); the session loop puts everything back exactly afterwards.
+constexpr LONG kParkSlack = 4;
+
+// True if the panel still sits in its parking spot relative to its split monitors, wherever the
+// desktop as a whole has moved to. One snapshot answers it, so a layout change cannot fall
+// between two reads.
+static bool StillParked(const PanelSession& p)
+{
+    auto snap = SnapshotMonitors();
+    std::vector<POINT> now;
+    for (UINT i = 0; i < p.regions.size(); i++)
+    {
+        auto* e = FindInSnapshot(snap, VirtualName(p.first + i));
+        if (!e) return false; // a split monitor is off: the next session switches it on again
+        now.push_back(e->position);
+    }
+    POINT origin = GroupOrigin(p.regions, now);
+    for (auto& e : snap)
+        if (e.targetId == p.target.targetId && e.adapter.LowPart == p.target.adapter.LowPart && e.adapter.HighPart == p.target.adapter.HighPart)
+            return Near(e.position, { origin.x + p.parkOffset.x, origin.y + p.parkOffset.y }, kParkSlack);
+    return false;
+}
+
 // Window-mode counterpart of Composite: shows one panel's split monitors in a topmost window
 // covering the (parked) panel, presenting through a flip-model swap chain on the panel's GPU.
 static Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG deadline)
@@ -1232,6 +1259,15 @@ static Outcome CompositeWindow(SharedView& shm, const PanelSession& p, ULONGLONG
                 Log(L"panel %u left the desktop", panel.targetId);
                 outcome = Outcome::Lost;
                 break;
+            }
+            // The whole desktop moved and the panel is still parked next to its split monitors:
+            // another display was made the primary one (Windows keeps the primary at the origin
+            // and shifts everything else). Nothing is wrong with the split, so the window follows.
+            if (!EqualRect(&cur, &rc) && cur.right - cur.left == rc.right - rc.left && cur.bottom - cur.top == rc.bottom - rc.top && StillParked(p))
+            {
+                Log(L"panel %u: the desktop moved, following the panel to (%ld,%ld)", panel.targetId, cur.left, cur.top);
+                rc = cur;
+                SetWindowPos(hwnd, HWND_TOPMOST, rc.left, rc.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             }
             if (!EqualRect(&cur, &rc))
             {
@@ -1523,6 +1559,26 @@ static void StartColorProfileInheritance(const std::vector<PanelSession>& ps)
 }
 
 
+// Stores which split monitor is the Windows primary display (`origin`: its index, or -1 when
+// another display is) as each panel's primary= setting.
+static void RememberPrimary(const std::vector<PanelSession>& ps, int origin)
+{
+    auto panels = LoadPanels();
+    bool dirty = false;
+    for (auto& c : panels)
+    {
+        int want = 0;
+        for (auto& p : ps)
+            if (Matches(c, p.target) && origin >= (int)p.first && origin < (int)(p.first + p.regions.size())) want = origin - (int)p.first + 1;
+        dirty |= c.primary != want;
+        c.primary = want;
+    }
+    if (!dirty) return;
+    if (origin >= 0) Log(L"split monitor %d was made the primary display: remembering it", origin + 1);
+    else Log(L"another display was made the primary display: no split monitor is set as primary any more");
+    SavePanels(panels);
+}
+
 // One full split session: plug every panel's monitors, take the panels over, composite until
 // stop / loss. Returns true if the session ended because a stop was requested.
 static bool RunSession(std::vector<PanelSession>& ps, ULONGLONG deadline)
@@ -1585,6 +1641,24 @@ static bool RunSession(std::vector<PanelSession>& ps, ULONGLONG deadline)
         Log(L"panel '%s' %ux%u@%s Hz (supports %s) at (%ld,%ld), scale %d%%, monitors %u..%u:%s", p.cfg.name.c_str(), p.target.width,
             p.target.height, FormatHz(p.refreshMilliHz).c_str(), rates.empty() ? L"?" : rates.c_str(), p.target.position.x, p.target.position.y, p.scale,
             p.first + 1, cfg.count, desc.c_str());
+    }
+
+    // One split monitor can be named the Windows primary display ("Main display" in the settings
+    // window, primary= in config.ini). Windows takes the display at the desktop origin for it, so
+    // the whole desktop moves until that monitor sits there.
+    for (auto& p : ps)
+    {
+        if (p.cfg.primary < 1 || p.cfg.primary > (int)p.regions.size()) continue;
+        const RECT at = desktop[p.first + p.cfg.primary - 1];
+        for (auto& r : desktop) OffsetRect(&r, -at.left, -at.top);
+        for (auto& r : otherRects) OffsetRect(&r, -at.left, -at.top);
+        for (auto& o : others)
+        {
+            o.position.x -= at.left;
+            o.position.y -= at.top;
+        }
+        Log(L"'%s' split monitor %u is the primary display: desktop moved by (%ld,%ld)", p.cfg.name.c_str(), p.first + p.cfg.primary, -at.left, -at.top);
+        break; // a desktop has one primary display
     }
 
     // Panels are still on the desktop here, so their colour profiles can be read (off-thread).
@@ -1677,6 +1751,7 @@ static bool RunSession(std::vector<PanelSession>& ps, ULONGLONG deadline)
         for (auto& p : ps)
         {
             others.push_back({ p.target.monitorDevicePath, park });
+            p.parkOffset = { park.x - (desktop[p.first].left - p.regions[0].left), park.y - (desktop[p.first].top - p.regions[0].top) };
             Log(L"panel '%s' parked at (%ld,%ld)", p.cfg.name.c_str(), park.x, park.y);
             park.x += (LONG)p.target.width;
             park.y += (LONG)p.target.height;
@@ -1739,6 +1814,9 @@ static bool RunSession(std::vector<PanelSession>& ps, ULONGLONG deadline)
     ULONGLONG superviseStart = GetTickCount64();
     std::vector<ULONGLONG> rateGrace(ps.size(), superviseStart + 10000); // let rate switches settle before judging them
     std::map<std::pair<int, int>, std::pair<int, int>> scaleCandidates;  // (panel, region) -> (percent, matching polls)
+    // The display at the desktop origin: a split monitor's index, -1 for any other display.
+    constexpr int kOriginUnknown = INT_MIN;
+    int originSeen = kOriginUnknown, originCandidate = kOriginUnknown, originPolls = 0;
     for (;;)
     {
         // The session was locked, or Windows switched to another desktop (Ctrl+Alt+Del, a secure
@@ -1782,19 +1860,16 @@ static bool RunSession(std::vector<PanelSession>& ps, ULONGLONG deadline)
                 // If Windows keeps undoing it, stop fighting for this minute.
                 if (corrections < 5 && !p.regions.empty())
                 {
-                    const MonitorSnapshot* first = FindInSnapshot(snap, VirtualName(p.first));
-                    bool drift = false, complete = first != nullptr;
-                    if (first)
+                    std::vector<POINT> now;
+                    for (UINT i = 0; i < p.regions.size(); i++)
+                        if (auto* e = FindInSnapshot(snap, VirtualName(p.first + i))) now.push_back(e->position);
+                    // Only a complete group can be glued (a monitor may be switched off with Win+P).
+                    // Moving it as a whole is fine; the parked panel goes along with a correction.
+                    if (now.size() == p.regions.size() && !GroupAligned(p.regions, now, GroupOrigin(p.regions, now)))
                     {
-                        LONG ox = first->position.x - p.regions[0].left, oy = first->position.y - p.regions[0].top;
-                        for (UINT i = 0; i < p.regions.size(); i++)
-                        {
-                            auto* e = FindInSnapshot(snap, VirtualName(p.first + i));
-                            if (!e) complete = false;
-                            else if (e->position.x != ox + p.regions[i].left || e->position.y != oy + p.regions[i].top) drift = true;
-                        }
+                        ParkedTarget parked{ p.target.adapter, p.target.targetId, p.parkOffset };
+                        if (KeepGroupAligned(p.first, p.regions, g_windowMode ? &parked : nullptr)) corrections++;
                     }
-                    if (complete && drift && KeepGroupAligned(p.first, p.regions)) corrections++;
                 }
                 int desired = g_desiredMilliHz[p.index].load();
                 if (g_windowMode && corrections < 5)
@@ -1882,6 +1957,34 @@ static bool RunSession(std::vector<PanelSession>& ps, ULONGLONG deadline)
                             if (Matches(c, p.target)) c.scales = p.scales;
                         SavePanels(panels);
                     }
+                }
+            }
+            // Another display was made the primary one in Windows Settings: the desktop moved as
+            // a whole, nothing was rebuilt. Remember the choice (two matching polls), or the next
+            // session would arrange the desktop with the old primary again. Only a change from
+            // what this session first saw counts, so an arrangement Windows refused at the start
+            // cannot overwrite the setting.
+            int origin = kOriginUnknown;
+            for (auto& e : snap)
+            {
+                if (e.position.x != 0 || e.position.y != 0) continue;
+                int n = e.name.rfind(L"Split ", 0) == 0 ? _wtoi(e.name.c_str() + 6) : 0;
+                origin = n >= 1 && n <= SD_MAX_MONITORS ? n - 1 : -1;
+            }
+            if (origin != kOriginUnknown)
+            {
+                if (originSeen == kOriginUnknown) originSeen = origin;
+                if (origin == originSeen) originPolls = 0;
+                else if (origin != originCandidate)
+                {
+                    originCandidate = origin;
+                    originPolls = 1;
+                }
+                else if (++originPolls >= 2)
+                {
+                    originSeen = origin;
+                    originPolls = 0;
+                    RememberPrimary(ps, origin);
                 }
             }
         }

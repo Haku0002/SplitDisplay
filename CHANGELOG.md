@@ -2,6 +2,24 @@
 
 Releases 0.4.1 - 0.5.0 were short-lived fix-up builds and have been withdrawn; their entries are kept below.
 
+## 0.5.2
+
+Choosing which split monitor is the Windows primary display (issue #2).
+
+- New *Main display* box in the settings window (`primary=` in a `[PanelN]` section of config.ini): the desktop
+  is arranged so that the chosen split monitor sits at the desktop origin, which makes it the primary display.
+  The default, *Chosen by Windows*, behaves as before.
+- Making another display the primary one in Windows Settings no longer tears the split down in window mode.
+  Windows moves the whole desktop for that; the compositor used to take the parked panel's new position for a
+  layout change and rebuilt the session, which also put the old primary back. It now follows the panel, and the
+  choice is remembered for later sessions.
+- The correction that glues a panel's split monitors back together anchored them at the first one. With another
+  split monitor as the primary display that left no display at the desktop origin, which Windows rejects
+  (`SetDisplayConfig` returned 87). The monitor at the origin is the anchor now, and the parked panel is put
+  back in its corner by the same call.
+- Not yet tried on a second machine: this build was checked with unit tests of the placement arithmetic and a
+  validate-only `SetDisplayConfig` probe, not on a split display.
+
 ## 0.5.1
 
 - Same features as 0.5.0. The updater now ignores the symbols archive when it picks the release package to

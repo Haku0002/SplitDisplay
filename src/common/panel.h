@@ -49,6 +49,7 @@ struct PanelConfig
     std::wstring layout;     // SerializeLayout() text; empty = default halves
     int refreshMilliHz = 0;  // milli-Hz for the whole display (all of its split monitors); 0 = keep Windows' setting
     std::vector<int> scales; // per-region scale percent in layout order; empty/0 = inherit the panel's scale
+    int primary = 0;         // 1-based region that is the Windows primary display; 0 = leave that to Windows
 };
 
 std::vector<PanelConfig> LoadPanels();

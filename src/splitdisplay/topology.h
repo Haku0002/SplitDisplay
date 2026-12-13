@@ -21,10 +21,21 @@ struct PlacedDisplay
 // at its saved position. Returns true once the arrangement is in effect.
 bool ArrangeMonitors(const std::vector<RECT>& desktop, const std::vector<PlacedDisplay>& others);
 
-// Keeps one panel's split monitors ("Split first+1" ...) touching exactly as on the panel, anchored
-// at the first one. Windows re-lays out the desktop after e.g. a refresh-rate change in Settings,
-// which can leave gaps the cursor cannot cross. Returns true if a correction was applied.
-bool KeepGroupAligned(UINT first, const std::vector<RECT>& regions);
+// A window-mode panel parked next to its split monitors: `offset` is its desktop position
+// relative to the panel's top-left corner in the split (GroupOrigin in placement.h).
+struct ParkedTarget
+{
+    LUID adapter{};
+    UINT32 targetId = 0;
+    POINT offset{};
+};
+
+// Keeps one panel's split monitors ("Split first+1" ...) touching exactly as on the panel, and
+// its parked panel (if any) in its corner. The monitor on the desktop origin stays where it is
+// (see GroupOrigin). Windows re-lays out the desktop after e.g. a refresh-rate or primary-display
+// change in Settings, which can leave gaps the cursor cannot cross. Returns true if a correction
+// was applied.
+bool KeepGroupAligned(UINT first, const std::vector<RECT>& regions, const ParkedTarget* parked);
 
 // Sets every named active monitor to the given rate (and saves it for Windows to restore next
 // time). The mode switch itself goes through ChangeDisplaySettingsEx, which only takes whole
