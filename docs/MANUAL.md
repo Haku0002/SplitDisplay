@@ -7,7 +7,7 @@ How SplitDisplay works, every setting and command, and its limits. The short int
 > let SplitDisplay own the display directly. On Home and Pro it falls back to an experimental
 > [window mode](#window-mode-windows-home-and-pro-experimental).
 
-SplitDisplay was built for foldable dual-panel portable monitors (such as the *Sculptor* 2 x 2560x1440 foldable).
+**SplitDisplay** was built for foldable dual-panel portable monitors (such as the *Sculptor* 2 x 2560x1440 foldable) and ultra-wide screens to create customized screen areas.
 Over DisplayPort these panels use MST and Windows sees two monitors. Over HDMI they show up as a single tall
 2560x2880 monitor. Windows then maximizes and fullscreens across both panels, and the taskbar and snapping treat
 them as one screen.
