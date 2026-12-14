@@ -3,6 +3,31 @@
 Releases 0.4.1 - 0.5.0 were short-lived fix-up builds and have been withdrawn; their entries are kept below.
 Release 0.6.0 was replaced by 0.6.1 on the day it came out and its downloads were removed; its entry is kept too.
 
+## 0.6.2
+
+Only the settings window changed. Checked with the unit tests, with the window at 320, 480, 640, 900 and 1280
+pixels wide (on no tab a control out of the window sideways or over another; every control of the Displays tab
+reached with the Tab key) and with a split on hardware in window mode whose primary region was switched between
+1280 and 640 pixels wide: on the 640-pixel region the window was 640 pixels wide with its cards in two rows,
+whether it was open while the region shrank, started on it, minimized or closed to the tray meanwhile, and on
+the 1280-pixel region and after the split stopped it had its usual size again.
+
+- The settings window adapts to its size (issue #3). It was 900 pixels wide at 100 % scaling and could not be
+  resized, so it did not fit a smaller display: when the primary display became a split region 640 pixels wide,
+  Windows cut it down (to 496 pixels in one run here, with 38 of its 94 controls partly or wholly out of reach)
+  or left it at full width, hanging over the edge of the display. The window can now be resized and maximized.
+  Each tab is a set of cards that stand side by side while there is room and go underneath each other when there
+  is not, and the cards scroll when the window is too short for them. Text keeps its size. On the Displays tab,
+  *Start split*, *Stop split*, *Discard changes* and *Apply layout* are in a bar at the bottom that does not
+  scroll away. The window opens as wide as before, or as wide as its display allows, and follows when the
+  displays change, when it is dropped on another display and when it is opened from the tray or restored.
+- The layout preview marks the split monitor chosen as *Main display* with "Main", in the colour of the
+  selection. Nothing is marked while the choice is *Chosen by Windows*.
+- The narrowest layout is 240 wide at 100 % scaling, which is what a display region 320 pixels wide holds at
+  125 %. Only on a display too small for that is everything drawn smaller, down to half size.
+- A drop-down list opens as wide as its longest entry, also where its box is narrower.
+- The hint under *Manual* on the Displays tab is shorter.
+
 ## 0.6.1
 
 A fix for a black picture after weeks of uptime, less copying in the driver and for the cursor, and the first

@@ -11,6 +11,10 @@
 //   Debug     logs, frame statistics, a timed test split, restoring the displays.
 // The line at the bottom (install / update progress and notices) is on every tab. What an option
 // does is a tooltip (kTips), not text in the window.
+//
+// The window can be resized. A tab is a set of cards (kLayout) in a scrolling pane: they stand side by
+// side while the window is wide enough and go underneath each other when it is not (card_flow.h). On the
+// Displays tab, start / stop and apply / discard stay in a bar under the pane, in reach however far it scrolls.
 
 #include <Windows.h>
 #include <CommCtrl.h>
@@ -29,6 +33,7 @@
 #include <vector>
 
 #include "autostart.h"
+#include "card_flow.h"
 #include "cursor_rate.h"
 #include "layout.h"
 #include "log.h"
@@ -38,6 +43,7 @@
 #include "shm.h"
 #include "topology.h"
 #include "updater.h"
+#include "window_fit.h"
 
 #ifndef SPLITDISPLAY_VERSION
 #define SPLITDISPLAY_VERSION "dev"
@@ -138,6 +144,8 @@ constexpr UINT_PTR kTimer = 1;       // status refresh, once a second while the 
 constexpr UINT_PTR kUpdateTimer = 2; // GitHub release check, every 6 hours
 constexpr wchar_t kCanvasClass[] = L"SplitDisplayLayoutCanvas";
 constexpr wchar_t kMapClass[] = L"SplitDisplayMonitorMap";
+constexpr wchar_t kPaneClass[] = L"SplitDisplayPane";
+constexpr UINT WM_APP_RELAYOUT = WM_APP + 6;
 
 // The tabs, in the order of their buttons. kEveryTab: a control shown on all of them.
 enum Tab : int { kTabDisplays, kTabGeneral, kTabAdvanced, kTabDebug, kTabCount };
@@ -155,9 +163,25 @@ struct MapItem
 struct Ui
 {
     HWND wnd = nullptr;
+    HWND pane = nullptr; // child of the window, parent of the controls of the tabs; scrolls
     HWND tips = nullptr; // the tooltip control
     HFONT font = nullptr, bold = nullptr, title = nullptr, smallFont = nullptr, linkFont = nullptr;
-    UINT dpi = 96;
+    UINT dpi = 96;        // of the layout: the monitor's, or less on a display too small for the window (FitWindow)
+    bool fitting = false; // FitWindow is moving the window
+    bool moving = false;  // the user is dragging or resizing the window
+    bool sizing = false;  // resizing it
+    bool minimized = false;
+    int wantW = 0, wantH = 0;   // client size to return to when the display allows it,
+    UINT wantDpi = 96;          // in pixels at this DPI
+    bool userSized = false;     // the user chose that size; until then the height follows the content
+    std::vector<RECT> cards;    // the cards of the current tab, in pane coordinates before scrolling
+    std::vector<std::pair<int, RECT>> placed; // its controls, likewise
+    int contentH = 0;           // height of all the cards
+    int scrollY = 0;
+    int previewPrimary = 0;     // the region marked as the main display in the layout preview, 1-based; 0: none
+    bool relayout = false;      // WM_APP_RELAYOUT is on its way
+    bool laidOutProblem = false; // g.problem when the cards were last laid out: it decides whether "Install now" has a place
+    HBRUSH cardBrush = nullptr;
     bool busy = false;
     bool splitActive = false;
     bool running = false;
@@ -207,90 +231,199 @@ struct Item
     const wchar_t* cls;
     const wchar_t* text;
     DWORD style;
-    int x, y, w, h; // 96-DPI units
-    int font;       // 0 normal, 1 bold, 2 title, 3 small, 4 link
-    int tab;        // enum Tab, or kEveryTab
+    int font; // 0 normal, 1 bold, 2 title, 3 small, 4 link
+    int tab;  // enum Tab, or kEveryTab: the title, the tab strip and the line at the bottom
 };
 
+// The buttons of the bar under the pane on the Displays tab.
+constexpr int kBarButtons[] = { IDC_START, IDC_STOP, IDC_LAYOUT_DISCARD, IDC_LAYOUT_APPLY };
+
+// In tab order. Where each one goes: kLayout for the cards of the tabs, Layout() for the rest.
 const Item kItems[] = {
-    { IDC_TITLE, WC_STATIC, L"SplitDisplay", SS_LEFT, 16, 12, 250, 28, 2, kEveryTab },
-    { IDC_VERSION, WC_STATIC, L"", SS_RIGHT, 700, 20, 184, 18, 3, kEveryTab },
-    { IDC_TAB_DISPLAYS, WC_BUTTON, L"Displays", BS_OWNERDRAW | WS_TABSTOP, 16, 46, 88, 30, 0, kEveryTab },
-    { IDC_TAB_GENERAL, WC_BUTTON, L"General", BS_OWNERDRAW | WS_TABSTOP, 104, 46, 84, 30, 0, kEveryTab },
-    { IDC_TAB_ADVANCED, WC_BUTTON, L"Advanced", BS_OWNERDRAW | WS_TABSTOP, 188, 46, 96, 30, 0, kEveryTab },
-    { IDC_TAB_DEBUG, WC_BUTTON, L"Debug", BS_OWNERDRAW | WS_TABSTOP, 284, 46, 76, 30, 0, kEveryTab },
-    { IDC_TAB_LINE, WC_STATIC, L"", SS_OWNERDRAW, 0, 76, 900, 1, 0, kEveryTab },
+    { IDC_TITLE, WC_STATIC, L"SplitDisplay", SS_LEFT, 2, kEveryTab },
+    { IDC_VERSION, WC_STATIC, L"", SS_RIGHT, 3, kEveryTab },
+    { IDC_TAB_DISPLAYS, WC_BUTTON, L"Displays", BS_OWNERDRAW | WS_TABSTOP, 0, kEveryTab },
+    { IDC_TAB_GENERAL, WC_BUTTON, L"General", BS_OWNERDRAW | WS_TABSTOP, 0, kEveryTab },
+    { IDC_TAB_ADVANCED, WC_BUTTON, L"Advanced", BS_OWNERDRAW | WS_TABSTOP, 0, kEveryTab },
+    { IDC_TAB_DEBUG, WC_BUTTON, L"Debug", BS_OWNERDRAW | WS_TABSTOP, 0, kEveryTab },
+    { IDC_TAB_LINE, WC_STATIC, L"", SS_OWNERDRAW, 0, kEveryTab },
 
-    { IDC_DRIVER_L, WC_STATIC, L"Driver", SS_LEFT, 16, 90, 80, 20, 1, kTabDisplays },
-    { IDC_DRIVER, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 100, 90, 204, 20, 0, kTabDisplays },
-    { IDC_INSTALL_NOW, WC_BUTTON, L"Install now", BS_PUSHBUTTON | WS_TABSTOP, 314, 86, 116, 28, 0, kTabDisplays },
-    { IDC_DISPLAY_L, WC_STATIC, L"Display", SS_LEFT, 16, 114, 80, 20, 1, kTabDisplays },
-    { IDC_DISPLAY, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 100, 114, 330, 20, 0, kTabDisplays },
-    { IDC_SPLIT_L, WC_STATIC, L"Split", SS_LEFT, 16, 138, 80, 20, 1, kTabDisplays },
-    { IDC_SPLIT, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 100, 138, 330, 20, 0, kTabDisplays },
-    { IDC_DISPLAYS_L, WC_STATIC, L"Displays: click one to choose and edit it", SS_LEFT, 16, 174, 414, 20, 1, kTabDisplays },
-    { IDC_MAP, kMapClass, L"", WS_TABSTOP, 16, 196, 414, 158, 0, kTabDisplays },
-    { IDC_PICK_INFO, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 16, 364, 270, 20, 0, kTabDisplays },
-    { IDC_PICK, WC_BUTTON, L"Split this display", BS_PUSHBUTTON | WS_TABSTOP, 294, 359, 136, 28, 0, kTabDisplays },
-    { IDC_START, WC_BUTTON, L"Start split", BS_PUSHBUTTON | WS_TABSTOP, 16, 400, 203, 34, 0, kTabDisplays },
-    { IDC_STOP, WC_BUTTON, L"Stop split", BS_PUSHBUTTON | WS_TABSTOP, 227, 400, 203, 34, 0, kTabDisplays },
-    { IDC_REFRESH_L, WC_STATIC, L"Refresh rate", SS_LEFT, 16, 448, 203, 20, 1, kTabDisplays },
-    { IDC_REFRESH, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 16, 470, 203, 200, 0, kTabDisplays },
-    { IDC_PRIMARY_L, WC_STATIC, L"Main display", SS_LEFT, 227, 448, 203, 20, 1, kTabDisplays },
-    { IDC_PRIMARY, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 227, 470, 203, 200, 0, kTabDisplays },
-    { IDC_HINT, WC_STATIC, L"Emergency exit while split: Ctrl+Alt+Shift+F12", SS_LEFT, 16, 510, 414, 20, 3, kTabDisplays },
+    { IDC_DRIVER_L, WC_STATIC, L"Driver", SS_LEFT, 1, kTabDisplays },
+    { IDC_DRIVER, WC_STATIC, L"", SS_LEFT, 0, kTabDisplays },
+    { IDC_INSTALL_NOW, WC_BUTTON, L"Install now", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_DISPLAY_L, WC_STATIC, L"Display", SS_LEFT, 1, kTabDisplays },
+    { IDC_DISPLAY, WC_STATIC, L"", SS_LEFT, 0, kTabDisplays },
+    { IDC_SPLIT_L, WC_STATIC, L"Split", SS_LEFT, 1, kTabDisplays },
+    { IDC_SPLIT, WC_STATIC, L"", SS_LEFT, 0, kTabDisplays },
+    { IDC_DISPLAYS_L, WC_STATIC, L"Displays: click one to choose and edit it", SS_LEFT, 1, kTabDisplays },
+    { IDC_MAP, kMapClass, L"", WS_TABSTOP, 0, kTabDisplays },
+    { IDC_PICK_INFO, WC_STATIC, L"", SS_LEFT, 0, kTabDisplays },
+    { IDC_PICK, WC_BUTTON, L"Split this display", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_REFRESH_L, WC_STATIC, L"Refresh rate", SS_LEFT, 1, kTabDisplays },
+    { IDC_REFRESH, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_PRIMARY_L, WC_STATIC, L"Main display", SS_LEFT, 1, kTabDisplays },
+    { IDC_PRIMARY, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_HINT, WC_STATIC, L"Emergency exit while split: Ctrl+Alt+Shift+F12", SS_LEFT, 3, kTabDisplays },
 
-    { IDC_LAYOUT_L, WC_STATIC, L"Layout", SS_LEFT, 452, 90, 100, 20, 1, kTabDisplays },
-    { IDC_PRESET, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 452, 114, 250, 300, 0, kTabDisplays },
-    { IDC_CANVAS, kCanvasClass, L"", WS_TABSTOP, 452, 148, 250, 382, 0, kTabDisplays },
+    { IDC_LAYOUT_L, WC_STATIC, L"Layout", SS_LEFT, 1, kTabDisplays },
+    { IDC_PRESET, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_CANVAS, kCanvasClass, L"", WS_TABSTOP, 0, kTabDisplays },
 
-    { IDC_SEL, WC_STATIC, L"", SS_LEFT, 716, 114, 168, 52, 0, kTabDisplays },
-    { IDC_EQUAL_L, WC_STATIC, L"Equal split", SS_LEFT, 716, 176, 168, 20, 1, kTabDisplays },
-    { IDC_EQUAL_DIR, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 716, 198, 168, 200, 0, kTabDisplays },
-    { IDC_EQUAL_N, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 716, 230, 70, 300, 0, kTabDisplays },
-    { IDC_EQUAL_GO, WC_BUTTON, L"Cut", BS_PUSHBUTTON | WS_TABSTOP, 794, 229, 90, 26, 0, kTabDisplays },
-    { IDC_MERGE, WC_BUTTON, L"Undo this cut", BS_PUSHBUTTON | WS_TABSTOP, 716, 264, 168, 26, 0, kTabDisplays },
-    { IDC_MANUAL_L, WC_STATIC, L"Manual", SS_LEFT, 716, 310, 168, 20, 1, kTabDisplays },
-    { IDC_MANUAL_INFO, WC_STATIC, L"", SS_LEFT, 716, 332, 168, 52, 0, kTabDisplays },
-    { IDC_MANUAL_POS, WC_EDIT, L"", ES_NUMBER | ES_RIGHT | WS_BORDER | WS_TABSTOP, 716, 388, 80, 24, 0, kTabDisplays },
-    { IDC_MANUAL_SET, WC_BUTTON, L"Move line", BS_PUSHBUTTON | WS_TABSTOP, 804, 387, 80, 26, 0, kTabDisplays },
-    { IDC_LAYOUT_STATE, WC_STATIC, L"", SS_LEFT, 716, 430, 168, 38, 3, kTabDisplays },
-    { IDC_LAYOUT_APPLY, WC_BUTTON, L"Apply layout", BS_PUSHBUTTON | WS_TABSTOP, 716, 470, 168, 30, 0, kTabDisplays },
-    { IDC_LAYOUT_DISCARD, WC_BUTTON, L"Discard changes", BS_PUSHBUTTON | WS_TABSTOP, 716, 504, 168, 26, 0, kTabDisplays },
+    { IDC_SEL, WC_STATIC, L"", SS_LEFT, 0, kTabDisplays },
+    { IDC_EQUAL_L, WC_STATIC, L"Equal split", SS_LEFT, 1, kTabDisplays },
+    { IDC_EQUAL_DIR, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_EQUAL_N, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_EQUAL_GO, WC_BUTTON, L"Cut", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_MERGE, WC_BUTTON, L"Undo this cut", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_MANUAL_L, WC_STATIC, L"Manual", SS_LEFT, 1, kTabDisplays },
+    { IDC_MANUAL_INFO, WC_STATIC, L"", SS_LEFT, 0, kTabDisplays },
+    { IDC_MANUAL_POS, WC_EDIT, L"", ES_NUMBER | ES_RIGHT | WS_BORDER | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_MANUAL_SET, WC_BUTTON, L"Move line", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_LAYOUT_STATE, WC_STATIC, L"", SS_LEFT, 3, kTabDisplays },
 
-    { IDC_STARTUP_L, WC_STATIC, L"Startup", SS_LEFT, 16, 90, 400, 20, 1, kTabGeneral },
-    { IDC_AUTOSTART, WC_BUTTON, L"Start splitting automatically when I sign in", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 114, 600, 22, 0, kTabGeneral },
-    { IDC_UPDATES_L, WC_STATIC, L"Updates", SS_LEFT, 16, 156, 400, 20, 1, kTabGeneral },
-    { IDC_UPDATE, WC_BUTTON, L"Check update", BS_PUSHBUTTON | WS_TABSTOP, 16, 180, 160, 28, 0, kTabGeneral },
-    { IDC_SETUP_L, WC_STATIC, L"Installation", SS_LEFT, 16, 228, 400, 20, 1, kTabGeneral },
-    { IDC_INSTALL, WC_BUTTON, L"Install now", BS_PUSHBUTTON | WS_TABSTOP, 16, 252, 160, 28, 0, kTabGeneral },
-    { IDC_UNINSTALL, WC_BUTTON, L"Uninstall...", BS_PUSHBUTTON | WS_TABSTOP, 184, 252, 120, 28, 0, kTabGeneral },
-    { IDC_ABOUT_L, WC_STATIC, L"About", SS_LEFT, 16, 300, 400, 20, 1, kTabGeneral },
-    { IDC_LINK, WC_STATIC, L"github.com/Haku0002/SplitDisplay", SS_LEFT | SS_NOTIFY, 16, 324, 260, 20, 4, kTabGeneral },
+    { IDC_STARTUP_L, WC_STATIC, L"Startup", SS_LEFT, 1, kTabGeneral },
+    { IDC_AUTOSTART, WC_BUTTON, L"Start splitting automatically when I sign in", BS_AUTOCHECKBOX | BS_MULTILINE | BS_TOP | WS_TABSTOP, 0, kTabGeneral },
+    { IDC_UPDATES_L, WC_STATIC, L"Updates", SS_LEFT, 1, kTabGeneral },
+    { IDC_UPDATE, WC_BUTTON, L"Check update", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabGeneral },
+    { IDC_SETUP_L, WC_STATIC, L"Installation", SS_LEFT, 1, kTabGeneral },
+    { IDC_INSTALL, WC_BUTTON, L"Install now", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabGeneral },
+    { IDC_UNINSTALL, WC_BUTTON, L"Uninstall...", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabGeneral },
+    { IDC_ABOUT_L, WC_STATIC, L"About", SS_LEFT, 1, kTabGeneral },
+    { IDC_LINK, WC_STATIC, L"github.com/Haku0002/SplitDisplay", SS_LEFT | SS_NOTIFY, 4, kTabGeneral },
 
     // SS_NOTIFY on a label: it takes the mouse, so its tooltip shows.
-    { IDC_MODE_L, WC_STATIC, L"Display method", SS_LEFT | SS_NOTIFY, 16, 90, 160, 20, 1, kTabAdvanced },
-    { IDC_MODE, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 16, 114, 380, 200, 0, kTabAdvanced },
-    { IDC_WINDOW_L, WC_STATIC, L"Window mode", SS_LEFT, 16, 162, 720, 20, 1, kTabAdvanced },
-    { IDC_NO_TEARING, WC_BUTTON, L"Prevent tearing (adds about one frame of latency)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 186, 600, 22, 0, kTabAdvanced },
-    { IDC_COMPAT, WC_BUTTON, L"Compatibility mode (like 0.4.3: slower, most conservative)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 210, 600, 22, 0, kTabAdvanced },
-    { IDC_CURSOR_L, WC_STATIC, L"Cursor updates", SS_LEFT | SS_NOTIFY, 16, 246, 160, 20, 0, kTabAdvanced },
-    { IDC_CURSOR_RATE, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 16, 268, 380, 200, 0, kTabAdvanced },
+    { IDC_MODE_L, WC_STATIC, L"Display method", SS_LEFT | SS_NOTIFY, 1, kTabAdvanced },
+    { IDC_MODE, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, kTabAdvanced },
+    { IDC_WINDOW_L, WC_STATIC, L"Window mode", SS_LEFT, 1, kTabAdvanced },
+    { IDC_NO_TEARING, WC_BUTTON, L"Prevent tearing (adds about one frame of latency)", BS_AUTOCHECKBOX | BS_MULTILINE | BS_TOP | WS_TABSTOP, 0, kTabAdvanced },
+    { IDC_COMPAT, WC_BUTTON, L"Compatibility mode (like 0.4.3: slower, most conservative)", BS_AUTOCHECKBOX | BS_MULTILINE | BS_TOP | WS_TABSTOP, 0, kTabAdvanced },
+    { IDC_CURSOR_L, WC_STATIC, L"Cursor updates", SS_LEFT | SS_NOTIFY, 0, kTabAdvanced },
+    { IDC_CURSOR_RATE, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, kTabAdvanced },
 
-    { IDC_FILES_L, WC_STATIC, L"Logs and settings", SS_LEFT, 16, 90, 400, 20, 1, kTabDebug },
-    { IDC_FILES_PATH, WC_STATIC, L"", SS_LEFT | SS_PATHELLIPSIS, 16, 114, 720, 18, 3, kTabDebug },
-    { IDC_LOGS, WC_BUTTON, L"Open folder", BS_PUSHBUTTON | WS_TABSTOP, 16, 138, 150, 28, 0, kTabDebug },
-    { IDC_CONFIG, WC_BUTTON, L"Open config.ini", BS_PUSHBUTTON | WS_TABSTOP, 174, 138, 150, 28, 0, kTabDebug },
-    { IDC_STATS, WC_BUTTON, L"Log frame statistics every 10 seconds", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 178, 600, 22, 0, kTabDebug },
-    { IDC_TEST_L, WC_STATIC, L"Test split", SS_LEFT, 16, 220, 400, 20, 1, kTabDebug },
-    { IDC_TEST, WC_BUTTON, L"Split for 30 seconds", BS_PUSHBUTTON | WS_TABSTOP, 16, 244, 200, 28, 0, kTabDebug },
-    { IDC_REVERT_L, WC_STATIC, L"Recovery", SS_LEFT, 16, 292, 400, 20, 1, kTabDebug },
-    { IDC_REVERT, WC_BUTTON, L"Restore displays", BS_PUSHBUTTON | WS_TABSTOP, 16, 316, 200, 28, 0, kTabDebug },
+    { IDC_FILES_L, WC_STATIC, L"Logs and settings", SS_LEFT, 1, kTabDebug },
+    { IDC_FILES_PATH, WC_STATIC, L"", SS_LEFT | SS_PATHELLIPSIS, 3, kTabDebug },
+    { IDC_LOGS, WC_BUTTON, L"Open folder", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDebug },
+    { IDC_CONFIG, WC_BUTTON, L"Open config.ini", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDebug },
+    { IDC_STATS, WC_BUTTON, L"Log frame statistics every 10 seconds", BS_AUTOCHECKBOX | BS_MULTILINE | BS_TOP | WS_TABSTOP, 0, kTabDebug },
+    { IDC_TEST_L, WC_STATIC, L"Test split", SS_LEFT, 1, kTabDebug },
+    { IDC_TEST, WC_BUTTON, L"Split for 30 seconds", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDebug },
+    { IDC_REVERT_L, WC_STATIC, L"Recovery", SS_LEFT, 1, kTabDebug },
+    { IDC_REVERT, WC_BUTTON, L"Restore displays", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDebug },
 
-    { IDC_FOOT_LINE, WC_STATIC, L"", SS_OWNERDRAW, 0, 542, 900, 1, 0, kEveryTab },
-    { IDC_UPDATE_INFO, WC_STATIC, L"", SS_LEFT | SS_ENDELLIPSIS, 16, 550, 868, 18, 3, kEveryTab },
+    // The bar under the pane (kBarButtons): after the cards in the tab order.
+    { IDC_START, WC_BUTTON, L"Start split", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_STOP, WC_BUTTON, L"Stop split", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_LAYOUT_DISCARD, WC_BUTTON, L"Discard changes", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_LAYOUT_APPLY, WC_BUTTON, L"Apply layout", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_FOOT_LINE, WC_STATIC, L"", SS_OWNERDRAW, 0, kEveryTab },
+    { IDC_UPDATE_INFO, WC_STATIC, L"", SS_LEFT, 3, kEveryTab },
 };
-constexpr int kClientW = 900, kClientH = 576;
+
+// Where the controls of the tabs go. A tab is cards, a card is rows, a row is controls. Sizes are in 96-DPI
+// units, and a card's widths include its padding.
+//   Card(tab, preferred width, least, most, share of the spare width in a row of cards)
+//   Row(space added above it, least width for its controls of width 0, pairs). In a card too narrow for that,
+//       or for its fixed widths, the controls of the row go underneath each other. With `pairs` the row is
+//       columns of a label over its control, listed label, control, label, control.
+//   { control, width, height }  width 0: shares what the fixed widths leave. height 0: what its text needs at
+//                               that width; kFill: the layout preview, as tall as its picture needs, and
+//                               taller when the card has height left.
+//   Col(least inner width, space above): the rows after it are a second column beside the rows before it in
+//       a card at least that wide inside its padding, and go under them, with that space added, in a narrower one.
+constexpr int kLayCard = -1, kLayRow = -2, kLayCol = -3, kFill = -1;
+struct Lay
+{
+    int id, a, b, c, d, e;
+};
+constexpr Lay Card(int tab, int pref, int least, int most, int grow)
+{
+    return { kLayCard, tab, pref, least, most, grow };
+}
+constexpr Lay Row(int above = 0, int leastShare = 0, bool pairs = false)
+{
+    return { kLayRow, above, leastShare, pairs, 0, 0 };
+}
+constexpr Lay Col(int leastInner, int above)
+{
+    return { kLayCol, leastInner, above, 0, 0, 0 };
+}
+
+const Lay kLayout[] = {
+    // Displays: state and the display map. The three cards are side by side in a window 900 pixels wide.
+    Card(kTabDisplays, 380, 200, 640, 2),
+    Row(0, 100), { IDC_DRIVER_L, 84, 20 }, { IDC_DRIVER }, { IDC_INSTALL_NOW, 116, 28 },
+    Row(0, 100), { IDC_DISPLAY_L, 84, 20 }, { IDC_DISPLAY },
+    Row(0, 100), { IDC_SPLIT_L, 84, 20 }, { IDC_SPLIT },
+    Row(10), { IDC_DISPLAYS_L },
+    Row(-2), { IDC_MAP, 0, 158 },
+    Row(0, 150), { IDC_PICK_INFO }, { IDC_PICK, 136, 28 },
+    Row(8, 150, true), { IDC_REFRESH_L, 0, 20 }, { IDC_REFRESH, 0, 24 }, { IDC_PRIMARY_L, 0, 20 }, { IDC_PRIMARY, 0, 24 },
+    Row(8), { IDC_HINT },
+    // Displays: the layout preview
+    Card(kTabDisplays, 256, 200, 560, 2),
+    Row(), { IDC_LAYOUT_L, 0, 20 },
+    Row(-2), { IDC_PRESET, 0, 24 },
+    Row(4), { IDC_CANVAS, 0, kFill },
+    // Displays: cutting the layout. Alone in a row of cards it takes the whole row, in two columns.
+    Card(kTabDisplays, 188, 188, 1600, 1),
+    Row(), { IDC_SEL, 0, 52 },
+    Row(4), { IDC_EQUAL_L, 0, 20 },
+    Row(-4), { IDC_EQUAL_DIR, 0, 24 },
+    Row(), { IDC_EQUAL_N, 70, 24 }, { IDC_EQUAL_GO, 0, 26 },
+    Row(), { IDC_MERGE, 0, 26 },
+    Col(400, 10),
+    Row(), { IDC_MANUAL_L, 0, 20 },
+    Row(-4), { IDC_MANUAL_INFO, 0, 36 },
+    Row(), { IDC_MANUAL_POS, 80, 24 }, { IDC_MANUAL_SET, 0, 26 },
+    Row(8), { IDC_LAYOUT_STATE, 0, 38 },
+
+    Card(kTabGeneral, 420, 200, 640, 1),
+    Row(), { IDC_STARTUP_L, 0, 20 },
+    Row(-2), { IDC_AUTOSTART },
+    Card(kTabGeneral, 420, 200, 640, 1),
+    Row(), { IDC_UPDATES_L, 0, 20 },
+    Row(), { IDC_UPDATE, 160, 28 },
+    Card(kTabGeneral, 420, 200, 640, 1),
+    Row(), { IDC_SETUP_L, 0, 20 },
+    Row(), { IDC_INSTALL, 160, 28 }, { IDC_UNINSTALL, 120, 28 },
+    Card(kTabGeneral, 420, 200, 640, 1),
+    Row(), { IDC_ABOUT_L, 0, 20 },
+    Row(-2), { IDC_LINK, 260, 20 },
+
+    Card(kTabAdvanced, 420, 200, 640, 1),
+    Row(), { IDC_MODE_L, 0, 20 },
+    Row(-2), { IDC_MODE, 0, 24 },
+    Card(kTabAdvanced, 420, 200, 640, 1),
+    Row(), { IDC_WINDOW_L },
+    Row(-2), { IDC_NO_TEARING },
+    Row(-2), { IDC_COMPAT },
+    Row(6), { IDC_CURSOR_L, 0, 20 },
+    Row(-4), { IDC_CURSOR_RATE, 0, 24 },
+
+    Card(kTabDebug, 420, 200, 640, 1),
+    Row(), { IDC_FILES_L, 0, 20 },
+    Row(-4), { IDC_FILES_PATH, 0, 18 },
+    Row(), { IDC_LOGS, 150, 28 }, { IDC_CONFIG, 150, 28 },
+    Row(2), { IDC_STATS },
+    Card(kTabDebug, 420, 200, 640, 1),
+    Row(), { IDC_TEST_L, 0, 20 },
+    Row(), { IDC_TEST, 200, 28 },
+    Card(kTabDebug, 420, 200, 640, 1),
+    Row(), { IDC_REVERT_L, 0, 20 },
+    Row(), { IDC_REVERT, 200, 28 },
+};
+
+// The client area at 100 % scaling: what the window opens with, and the smallest the layout is made for.
+// A display can be split into regions as narrow as 320 pixels; 240 is what a window that wide has at 125 %
+// scaling. A card is at least 200 wide: what is left of 240 beside the margins and a scroll bar.
+constexpr int kDefaultClientW = 900, kDefaultClientH = 600;
+constexpr int kMinClientW = 240, kMinClientH = 300;
+constexpr int kTabTop = 46, kTabH = 30;       // the tab strip, under the title
+constexpr int kBarButtonW = 132, kBarButtonH = 30, kBarPad = 8; // the bar under the pane
+constexpr int kNotePad = 7;                   // around the note at the bottom
+constexpr int kCardGap = 12, kCardPad = 12;   // between cards and around them; inside a card
+constexpr int kColGap = 20;                   // between the two columns of a card
+constexpr int kRowGap = 6, kCellGap = 8;      // between the rows of a card; between the controls of a row
 
 // What a control does, shown while the mouse rests on it. `also` is a second control with the same
 // text: the option's label, which still answers while the option itself is greyed out.
@@ -342,7 +475,21 @@ int S(int v)
 
 HWND Ctl(int id)
 {
-    return GetDlgItem(g.wnd, id);
+    HWND h = GetDlgItem(g.wnd, id);
+    return h ? h : GetDlgItem(g.pane, id);
+}
+
+const Item* FindItem(int id)
+{
+    for (auto& it : kItems)
+        if (it.id == id) return &it;
+    return nullptr;
+}
+
+// A child of the window itself. The other controls of the tabs are children of the pane.
+bool OutsidePane(const Item& it)
+{
+    return it.tab == kEveryTab || std::find(std::begin(kBarButtons), std::end(kBarButtons), it.id) != std::end(kBarButtons);
 }
 
 std::wstring ExeDir()
@@ -393,22 +540,357 @@ void CreateTips()
     SendMessageW(g.tips, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000); // long enough to read a paragraph
 }
 
-void Layout()
+#pragma region Layout
+
+// The fonts follow the layout DPI.
+void ApplyFonts()
 {
     MakeFonts();
-    if (g.tips)
-    {
-        SendMessageW(g.tips, WM_SETFONT, (WPARAM)g.font, FALSE);
-        SendMessageW(g.tips, TTM_SETMAXTIPWIDTH, 0, S(380)); // a width makes the text wrap and honours line breaks
-    }
+    if (g.tips) SendMessageW(g.tips, WM_SETFONT, (WPARAM)g.font, FALSE);
     for (auto& it : kItems)
     {
-        HWND h = Ctl(it.id);
-        SetWindowPos(h, nullptr, S(it.x), S(it.y), S(it.w), S(it.h), SWP_NOZORDER | SWP_NOACTIVATE);
         HFONT f = it.font == 4 ? g.linkFont : it.font == 2 ? g.title : it.font == 1 ? g.bold : it.font == 3 ? g.smallFont : g.font;
-        SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE);
+        SendMessageW(Ctl(it.id), WM_SETFONT, (WPARAM)f, TRUE);
     }
 }
+
+// The height a label or a check box needs to show all of its text at a width.
+int TextHeight(int id, int width)
+{
+    HWND h = Ctl(id);
+    const Item* it = FindItem(id);
+    bool check = it && wcscmp(it->cls, WC_BUTTON) == 0; // the box takes room on the left
+    if (check) width -= S(18);
+    wchar_t text[512];
+    int len = GetWindowTextW(h, text, 512);
+    HDC dc = GetDC(h);
+    HGDIOBJ old = SelectObject(dc, (HFONT)SendMessageW(h, WM_GETFONT, 0, 0));
+    RECT r{ 0, 0, std::max(width, 1), 0 };
+    DrawTextW(dc, len ? text : L" ", -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_EXPANDTABS);
+    SelectObject(dc, old);
+    ReleaseDC(h, dc);
+    return r.bottom + S(check ? 6 : 4);
+}
+
+// "Install now" on the Displays tab has a place only while the driver is missing.
+bool HasPlace(int id)
+{
+    return id != IDC_INSTALL_NOW || g.problem;
+}
+
+using Placed = std::vector<std::pair<int, RECT>>;
+
+// Lays out rows, [row, end) in kLayout, in a strip `width` wide whose top left is (x, y). `extra` is height
+// the strip has beyond what the rows need; a kFill control takes it. Returns the height, and with `out`
+// where each control goes.
+int LayoutRows(const Lay* row, const Lay* end, int width, int extra, int x, int y, Placed* out)
+{
+    int top = y;
+    bool first = true;
+    while (row < end)
+    {
+        const Lay* r = row++;
+        std::vector<const Lay*> cells;
+        for (; row < end && row->id >= 0; ++row)
+            if (HasPlace(row->id)) cells.push_back(row);
+        if (cells.empty()) continue;
+        if (!first) y += S(kRowGap + r->a);
+        first = false;
+
+        auto height = [&](const Lay* c, int w) {
+            // The preview shows the display at its proportions, with the margin MapFor() leaves around it.
+            if (c->b == kFill) return std::clamp(MulDiv(w - 2 * S(8), g.panelH, std::max(1, g.panelW)) + 2 * S(8), S(120), S(380)) + extra;
+            return c->b ? S(c->b) : TextHeight(c->id, w);
+        };
+        if (r->c)
+        {
+            int columns = (int)cells.size() / 2, gap = S(kCellGap), tallest = 0;
+            bool stacked = width - gap * (columns - 1) < columns * S(r->b);
+            int cw = stacked ? width : (width - gap * (columns - 1)) / columns;
+            for (int i = 0; i < columns; ++i)
+            {
+                const Lay *label = cells[2 * i], *ctl = cells[2 * i + 1];
+                int cx = stacked ? x : x + i * (cw + gap), labelH = height(label, cw), ctlTop = y + labelH + S(2), ctlH = height(ctl, cw);
+                if (out)
+                {
+                    out->push_back({ label->id, { cx, y, cx + cw, y + labelH } });
+                    out->push_back({ ctl->id, { cx, ctlTop, cx + cw, ctlTop + ctlH } });
+                }
+                if (stacked) y = ctlTop + ctlH + (i + 1 < columns ? S(kRowGap) : 0);
+                else tallest = std::max(tallest, labelH + S(2) + ctlH);
+            }
+            y += tallest;
+            continue;
+        }
+        int fixed = S(kCellGap) * ((int)cells.size() - 1), shares = 0;
+        for (auto* c : cells)
+        {
+            if (c->a) fixed += std::min(S(c->a), width);
+            else ++shares;
+        }
+        if (cells.size() > 1 && width - fixed < shares * S(r->b))
+        {
+            // Underneath each other, each at its own width.
+            for (size_t i = 0; i < cells.size(); ++i)
+            {
+                int w = cells[i]->a ? std::min(S(cells[i]->a), width) : width;
+                int h = height(cells[i], w);
+                if (out) out->push_back({ cells[i]->id, { x, y, x + w, y + h } });
+                y += h + (i + 1 < cells.size() ? S(2) : 0);
+            }
+            continue;
+        }
+        int share = shares ? std::max(0, width - fixed) / shares : 0;
+        std::vector<int> w(cells.size()), h(cells.size());
+        int rowH = 0;
+        for (size_t i = 0; i < cells.size(); ++i)
+        {
+            w[i] = cells[i]->a ? std::min(S(cells[i]->a), width) : share;
+            h[i] = height(cells[i], w[i]);
+            rowH = std::max(rowH, h[i]);
+        }
+        int cx = x;
+        for (size_t i = 0; i < cells.size(); ++i)
+        {
+            // Text next to a taller button sits at the button's text, not at its top edge.
+            int cy = y + std::min((rowH - h[i]) / 2, S(4));
+            if (out) out->push_back({ cells[i]->id, { cx, cy, cx + w[i], cy + h[i] } });
+            cx += w[i] + S(kCellGap);
+        }
+        y += rowH;
+    }
+    return y - top;
+}
+
+// Lays out one card, whose entries in kLayout are [row, end): its rows, in two columns where it has a Col
+// and is wide enough for it.
+int LayoutCard(const Lay* row, const Lay* end, int width, int extra, int x, int y, Placed* out)
+{
+    const Lay* col = std::find_if(row, end, [](const Lay& l) { return l.id == kLayCol; });
+    if (col == end) return LayoutRows(row, end, width, extra, x, y, out);
+    if (width >= S(col->a))
+    {
+        int half = (width - S(kColGap)) / 2;
+        return std::max(LayoutRows(row, col, half, 0, x, y, out), LayoutRows(col + 1, end, half, 0, x + half + S(kColGap), y, out));
+    }
+    int upper = LayoutRows(row, col, width, 0, x, y, out) + S(kRowGap + col->b);
+    return upper + LayoutRows(col + 1, end, width, 0, x, y + upper, out);
+}
+
+// Arranges the cards of a tab in a strip `width` wide and returns the height. With `cards` and `controls`
+// it also reports where they go, relative to the top left of the strip. Cards in one row are equally tall.
+int FlowTab(int tab, int width, std::vector<RECT>* cards, Placed* controls)
+{
+    std::vector<std::pair<const Lay*, const Lay*>> list; // each card's rows in kLayout
+    const Lay* layEnd = kLayout + std::size(kLayout);
+    for (const Lay* p = kLayout; p < layEnd;)
+    {
+        const Lay* next = p + 1;
+        while (next < layEnd && next->id != kLayCard) ++next;
+        if (p->a == tab) list.push_back({ p + 1, next });
+        p = next;
+    }
+    std::vector<FlowCard> flow;
+    for (auto& rows : list)
+    {
+        const Lay& card = rows.first[-1];
+        flow.push_back({ S(card.b), S(card.c), S(card.d), card.e });
+    }
+    auto slots = FlowCards(flow, width, S(kCardGap));
+    int pad = S(kCardPad);
+    std::vector<int> need(list.size());
+    for (size_t i = 0; i < list.size(); ++i) need[i] = LayoutCard(list[i].first, list[i].second, slots[i].w - 2 * pad, 0, 0, 0, nullptr);
+
+    int y = 0;
+    for (size_t first = 0; first < list.size();)
+    {
+        size_t end = first;
+        int rowH = 0;
+        for (; end < list.size() && slots[end].row == slots[first].row; ++end) rowH = std::max(rowH, need[end]);
+        for (size_t i = first; i < end; ++i)
+        {
+            RECT rc{ slots[i].x, y, slots[i].x + slots[i].w, y + rowH + 2 * pad };
+            if (cards) cards->push_back(rc);
+            if (controls) LayoutCard(list[i].first, list[i].second, slots[i].w - 2 * pad, rowH - need[i], rc.left + pad, rc.top + pad, controls);
+        }
+        y += rowH + 2 * pad + S(kCardGap);
+        first = end;
+    }
+    return std::max(0, y - S(kCardGap));
+}
+
+// Space left and right of the cards and of the title: less in a narrow window.
+int Margin(int clientW)
+{
+    return S(clientW < S(480) ? 8 : 16);
+}
+
+// The bar of the Displays tab is one row of four buttons, or two rows of two in a narrow window.
+int BarRows(int clientW)
+{
+    return 4 * S(kBarButtonW) + 3 * S(kCellGap) <= clientW - 2 * Margin(clientW) ? 1 : 2;
+}
+
+// What is above the pane: the title, the tab strip and a line.
+int HeaderHeight()
+{
+    return S(kTabTop) + S(kTabH) + S(1);
+}
+
+// What is under the pane: a line, the bar on the Displays tab, and the note, which is `noteH` high.
+int FooterHeight(int tab, int clientW, int noteH)
+{
+    int rows = BarRows(clientW);
+    int bar = tab == kTabDisplays ? 2 * S(kBarPad) + rows * S(kBarButtonH) + (rows - 1) * S(kRowGap) : S(kNotePad);
+    return S(1) + bar + noteH + S(kNotePad);
+}
+
+// Puts the controls of the current tab where g.placed says, less the scroll position.
+void MoveControls()
+{
+    // All at once: one by one they would be drawn at their old and new places in turn while scrolling.
+    HDWP batch = BeginDeferWindowPos((int)g.placed.size());
+    for (auto& [id, rc] : g.placed)
+    {
+        const Item* it = FindItem(id);
+        // A combo box's height is that of its list when it drops down.
+        int h = it && wcscmp(it->cls, WC_COMBOBOX) == 0 ? S(300) : rc.bottom - rc.top;
+        if (batch) batch = DeferWindowPos(batch, Ctl(id), nullptr, rc.left, rc.top - g.scrollY, rc.right - rc.left, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (batch) EndDeferWindowPos(batch);
+    InvalidateRect(g.pane, nullptr, TRUE);
+}
+
+// Arranges the cards of the current tab in the pane, with a scroll bar when they are taller than it.
+void PlaceContent()
+{
+    RECT wr;
+    GetWindowRect(g.pane, &wr);
+    int paneW = wr.right - wr.left, paneH = wr.bottom - wr.top, m = Margin(paneW), top = S(kCardGap);
+    auto flow = [&](int width) {
+        g.cards.clear();
+        g.placed.clear();
+        g.contentH = FlowTab(g.tab, width - 2 * m, &g.cards, &g.placed) + 2 * top;
+    };
+    flow(paneW);
+    if (g.contentH > paneH) flow(paneW - GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(g.pane)));
+    for (auto& rc : g.cards) OffsetRect(&rc, m, top);
+    for (auto& [id, rc] : g.placed) OffsetRect(&rc, m, top);
+    g.laidOutProblem = g.problem;
+
+    g.scrollY = std::clamp(g.scrollY, 0, std::max(0, g.contentH - paneH));
+    SCROLLINFO si{ sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS };
+    si.nMax = g.contentH - 1;
+    si.nPage = paneH;
+    si.nPos = g.scrollY;
+    SetScrollInfo(g.pane, SB_VERT, &si, TRUE);
+    MoveControls();
+}
+
+// Places everything for the size the window has.
+void Layout()
+{
+    RECT rc;
+    GetClientRect(g.wnd, &rc);
+    int w = rc.right, h = rc.bottom, m = Margin(w);
+    auto move = [](int id, int x, int y, int cx, int cy) { SetWindowPos(Ctl(id), nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE); };
+    // A width makes a tooltip's text wrap and honours its line breaks.
+    if (g.tips) SendMessageW(g.tips, TTM_SETMAXTIPWIDTH, 0, std::min(S(380), std::max(S(120), w - S(24))));
+
+    int versionW = S(64);
+    move(IDC_TITLE, m, S(12), std::max(0, w - 2 * m - versionW), S(28));
+    move(IDC_VERSION, w - m - versionW, S(20), versionW, S(18));
+    // The tab buttons give up padding when the window is narrower than the four of them.
+    const int tabW[kTabCount] = { 88, 84, 96, 76 };
+    int all = 0, x = m;
+    for (int t : tabW) all += S(t);
+    for (int i = 0; i < kTabCount; ++i)
+    {
+        int tw = std::min(S(tabW[i]), S(tabW[i]) * (w - 2 * m) / all);
+        move(IDC_TAB_DISPLAYS + i, x, S(kTabTop), tw, S(kTabH));
+        x += tw;
+    }
+    move(IDC_TAB_LINE, 0, S(kTabTop) + S(kTabH), w, S(1));
+
+    // Under the pane: a line, the bar of the Displays tab, the note (up to four lines).
+    int noteH = std::min(TextHeight(IDC_UPDATE_INFO, w - 2 * m), S(60));
+    int foot = h - FooterHeight(g.tab, w, noteH);
+    move(IDC_FOOT_LINE, 0, foot, w, S(1));
+    move(IDC_UPDATE_INFO, m, h - S(kNotePad) - noteH, w - 2 * m, noteH);
+    if (g.tab == kTabDisplays)
+    {
+        int bw = S(kBarButtonW), bh = S(kBarButtonH), gap = S(kCellGap), top = foot + S(1) + S(kBarPad);
+        if (BarRows(w) == 1)
+        {
+            // Start / stop on the left, discard / apply on the right.
+            move(IDC_START, m, top, bw, bh);
+            move(IDC_STOP, m + bw + gap, top, bw, bh);
+            move(IDC_LAYOUT_DISCARD, w - m - 2 * bw - gap, top, bw, bh);
+            move(IDC_LAYOUT_APPLY, w - m - bw, top, bw, bh);
+        }
+        else
+        {
+            int half = (w - 2 * m - gap) / 2;
+            move(IDC_START, m, top, half, bh);
+            move(IDC_STOP, m + half + gap, top, half, bh);
+            move(IDC_LAYOUT_DISCARD, m, top + bh + S(kRowGap), half, bh);
+            move(IDC_LAYOUT_APPLY, m + half + gap, top + bh + S(kRowGap), half, bh);
+        }
+    }
+    SetWindowPos(g.pane, nullptr, 0, HeaderHeight(), w, std::max(0, foot - HeaderHeight()), SWP_NOZORDER | SWP_NOACTIVATE);
+    PlaceContent();
+}
+
+// The client height at which the Displays tab, the tallest, needs no scrolling at a client width.
+int ContentClientHeight(int clientW)
+{
+    return HeaderHeight() + 2 * S(kCardGap) + FlowTab(kTabDisplays, clientW - 2 * Margin(clientW), nullptr, nullptr) +
+           FooterHeight(kTabDisplays, clientW, S(18));
+}
+
+// Redoes the layout once the messages already queued have been handled.
+void RequestLayout()
+{
+    if (g.relayout || !g.wnd) return;
+    g.relayout = true;
+    PostMessageW(g.wnd, WM_APP_RELAYOUT, 0, 0);
+}
+
+// For a control that is as tall as its text needs: the layout follows a new text.
+void SetText(int id, const wchar_t* text)
+{
+    HWND h = Ctl(id);
+    wchar_t now[512];
+    GetWindowTextW(h, now, 512);
+    if (wcscmp(now, text) == 0) return;
+    SetWindowTextW(h, text);
+    RequestLayout();
+}
+
+void ScrollTo(int y)
+{
+    RECT rc;
+    GetClientRect(g.pane, &rc);
+    y = std::clamp(y, 0, std::max(0, g.contentH - (int)rc.bottom));
+    if (y == g.scrollY) return;
+    g.scrollY = y;
+    SetScrollPos(g.pane, SB_VERT, y, TRUE);
+    MoveControls();
+}
+
+// Scrolls so that a control of the pane, one that has just got the focus, is in view. Of one taller than
+// the pane, its top is.
+void Reveal(HWND ctl)
+{
+    RECT rc, pane;
+    GetWindowRect(ctl, &rc);
+    MapWindowPoints(nullptr, g.pane, (POINT*)&rc, 2);
+    GetClientRect(g.pane, &pane);
+    if (rc.top < S(8) || rc.bottom - rc.top > pane.bottom - 2 * S(8)) ScrollTo(g.scrollY + rc.top - S(8));
+    else if (rc.bottom > pane.bottom - S(8)) ScrollTo(g.scrollY + rc.bottom - pane.bottom + S(8));
+}
+
+#pragma endregion
 
 bool IsDarkMode()
 {
@@ -418,8 +900,11 @@ bool IsDarkMode()
     return light == 0;
 }
 
-COLORREF BgColor() { return g.dark ? RGB(0x20, 0x20, 0x20) : GetSysColor(COLOR_WINDOW); }
-COLORREF InputBgColor() { return g.dark ? RGB(0x2B, 0x2B, 0x2B) : GetSysColor(COLOR_WINDOW); }
+// The window, and on it the cards that hold the controls of a tab.
+COLORREF BgColor() { return g.dark ? RGB(0x20, 0x20, 0x20) : GetSysColor(COLOR_3DFACE); }
+COLORREF CardColor() { return g.dark ? RGB(0x2B, 0x2B, 0x2B) : GetSysColor(COLOR_WINDOW); }
+COLORREF CardEdgeColor() { return g.dark ? RGB(0x3A, 0x3A, 0x3A) : GetSysColor(COLOR_3DLIGHT); }
+COLORREF InputBgColor() { return g.dark ? RGB(0x20, 0x20, 0x20) : GetSysColor(COLOR_WINDOW); }
 COLORREF TextColor() { return g.dark ? RGB(0xF0, 0xF0, 0xF0) : GetSysColor(COLOR_WINDOWTEXT); }
 COLORREF MutedTextColor() { return g.dark ? RGB(0xA6, 0xA6, 0xA6) : GetSysColor(COLOR_GRAYTEXT); }
 COLORREF AccentColor() { return g.dark ? kAccentDark : kAccent; }
@@ -451,9 +936,13 @@ void ApplyTheme()
     SetClassLongPtrW(g.wnd, GCLP_HBRBACKGROUND, (LONG_PTR)brush);
     if (g.bgBrush) DeleteObject(g.bgBrush);
     if (g.inputBrush) DeleteObject(g.inputBrush);
+    if (g.cardBrush) DeleteObject(g.cardBrush);
     g.bgBrush = brush;
     g.inputBrush = inBrush;
+    g.cardBrush = CreateSolidBrush(CardColor());
     if (g.tips) SetWindowTheme(g.tips, g.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    if (allowWindow) allowWindow(g.pane, g.dark);
+    SetWindowTheme(g.pane, g.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr); // its scroll bar
     for (auto& it : kItems)
     {
         HWND h = Ctl(it.id);
@@ -478,7 +967,7 @@ void ApplyTheme()
             SetWindowTheme(h, g.dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         }
     }
-    InvalidateRect(g.wnd, nullptr, TRUE);
+    RedrawWindow(g.wnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 // Secondary text: explanations and state notes.
@@ -501,6 +990,7 @@ bool IsMutedText(int id)
 void ShowInstallNow()
 {
     ShowWindow(Ctl(IDC_INSTALL_NOW), g.tab == kTabDisplays && g.problem ? SW_SHOW : SW_HIDE);
+    if (g.problem != g.laidOutProblem) RequestLayout();
 }
 
 // The tabs are plain child controls of the one window: switching shows those of one tab.
@@ -512,6 +1002,8 @@ void ShowTab(int tab)
     if (visible) SendMessageW(g.wnd, WM_SETREDRAW, FALSE, 0);
     for (auto& it : kItems) ShowWindow(Ctl(it.id), it.tab == kEveryTab || it.tab == tab ? SW_SHOW : SW_HIDE);
     ShowInstallNow();
+    g.scrollY = 0;
+    Layout();
     if (visible)
     {
         SendMessageW(g.wnd, WM_SETREDRAW, TRUE, 0);
@@ -706,7 +1198,7 @@ void PaintMap(HWND canvas, HDC dc)
     HDC mem = CreateCompatibleDC(dc);
     HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
-    HBRUSH bg = CreateSolidBrush(g.dark ? RGB(0x2B, 0x2B, 0x2B) : RGB(0xF3, 0xF3, 0xF3));
+    HBRUSH bg = CreateSolidBrush(BgColor()); // set into its card
     FillRect(mem, &rc, bg);
     DeleteObject(bg);
     SetBkMode(mem, TRANSPARENT);
@@ -765,7 +1257,7 @@ void UpdatePrimaryControl();
 void UpdatePick()
 {
     const MapItem* m = PickedItem();
-    SetWindowTextW(Ctl(IDC_PICK_INFO), m ? Describe(m->target).c_str() : L"Click a display above.");
+    SetText(IDC_PICK_INFO, m ? Describe(m->target).c_str() : L"Click a display above.");
     bool selected = m && ConfigIndex(g.panels, m->target) >= 0;
     SetWindowTextW(Ctl(IDC_PICK), selected ? L"Don't split this display" : L"Split this display");
     EnableWindow(Ctl(IDC_PICK), m && !g.busy);
@@ -861,7 +1353,7 @@ void UpdateAdvancedOptions()
         if (g.modes[i] == mode) SendMessageW(modeBox, CB_SETCURSEL, i, 0);
     }
     EnableWindow(modeBox, !g.busy);
-    SetWindowTextW(Ctl(IDC_WINDOW_L), window ? L"Window mode" : L"Window mode (not in use: the display method is exclusive)");
+    SetText(IDC_WINDOW_L, window ? L"Window mode" : L"Window mode (not in use: the display method is exclusive)");
 
     bool compat = ReadConfigInt(L"compat", 0) != 0;
     bool noTearing = ReadConfigInt(L"tearing", 1) == 0;
@@ -979,7 +1471,7 @@ void UpdateLayoutControls()
     }
     else
     {
-        SetWindowTextW(Ctl(IDC_MANUAL_INFO), L"Drag a line in the preview, or click it and type an exact position.");
+        SetWindowTextW(Ctl(IDC_MANUAL_INFO), L"Drag a line, or click it and type a position.");
     }
     EnableWindow(Ctl(IDC_MANUAL_POS), g.selSplitter.has_value());
     EnableWindow(Ctl(IDC_MANUAL_SET), g.selSplitter.has_value());
@@ -1017,10 +1509,11 @@ void LoadDraftFromConfig()
 {
     g.editing = g.pick;
     const MapItem* m = PickedItem();
-    if (m && m->target.width && m->target.height)
+    if (m && m->target.width && m->target.height && (g.panelW != (int)m->target.width || g.panelH != (int)m->target.height))
     {
         g.panelW = (int)m->target.width;
         g.panelH = (int)m->target.height;
+        RequestLayout(); // the preview is as tall as the proportions of the display need
     }
     g.panels = LoadPanels();
     const auto& panels = g.panels;
@@ -1090,7 +1583,7 @@ void PaintCanvas(HWND canvas, HDC dc)
     HDC mem = CreateCompatibleDC(dc);
     HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
-    FillRect(mem, &rc, g.bgBrush ? g.bgBrush : GetSysColorBrush(COLOR_WINDOW));
+    FillRect(mem, &rc, g.cardBrush ? g.cardBrush : GetSysColorBrush(COLOR_WINDOW));
 
     auto map = MapFor(canvas);
     RECT panel{ map.ToX(0), map.ToY(0), map.ToX(g.panelW), map.ToY(g.panelH) };
@@ -1125,14 +1618,24 @@ void PaintCanvas(HWND canvas, HDC dc)
             DeleteObject(a);
         }
 
+        // Number and size, and under them "Main" on the main display, in the colour of the selection.
+        bool primary = (int)i + 1 == g.previewPrimary;
         wchar_t label[64];
         swprintf_s(label, L"%zu\n%d x %d", i + 1, r.right - r.left, r.bottom - r.top);
-        SetTextColor(mem, g.dark ? RGB(0xF0, 0xF0, 0xF0) : RGB(0x20, 0x20, 0x20));
-        RECT measure = c;
+        RECT measure = c, tag = c;
         DrawTextW(mem, label, -1, &measure, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+        if (primary) DrawTextW(mem, L"Main", -1, &tag, DT_CENTER | DT_SINGLELINE | DT_CALCRECT);
+        int labelH = measure.bottom - measure.top, tagH = primary ? tag.bottom - tag.top : 0;
         RECT t = c;
-        t.top = (c.top + c.bottom - (measure.bottom - measure.top)) / 2;
+        t.top = (c.top + c.bottom - labelH - tagH) / 2;
+        SetTextColor(mem, g.dark ? RGB(0xF0, 0xF0, 0xF0) : RGB(0x20, 0x20, 0x20));
         DrawTextW(mem, label, -1, &t, DT_CENTER | DT_WORDBREAK | DT_NOCLIP);
+        if (primary)
+        {
+            t.top += labelH;
+            SetTextColor(mem, AccentColor());
+            DrawTextW(mem, L"Main", -1, &t, DT_CENTER | DT_SINGLELINE | DT_NOCLIP);
+        }
     }
     SelectObject(mem, oldFont);
 
@@ -1422,6 +1925,11 @@ void UpdatePrimaryControl()
     int want = idx < 0 ? -1 : g.panels[idx].primary >= 1 && g.panels[idx].primary <= regions ? g.panels[idx].primary : 0;
     if ((int)SendMessageW(box, CB_GETCURSEL, 0, 0) != want) SendMessageW(box, CB_SETCURSEL, (WPARAM)want, 0);
     EnableWindow(box, idx >= 0 && !g.busy);
+    if (std::max(want, 0) != g.previewPrimary)
+    {
+        g.previewPrimary = std::max(want, 0);
+        InvalidateCanvas(); // the preview marks the main display
+    }
 }
 
 void OnPrimaryPiece()
@@ -1458,7 +1966,7 @@ void UpdateStatus(bool rebuildMap)
     bool driver = shm.OpenReadOnly() || shm.Open();
     bool olderDriver = !driver && SharedView::IsOlderVersionLoaded();
     bool installedCurrent = driver && IsInstalledAndCurrent();
-    SetWindowTextW(Ctl(IDC_DRIVER),
+    SetText(IDC_DRIVER,
         driver      ? L"Installed and loaded"
       : olderDriver ? L"Outdated driver loaded"
                     : L"Not loaded");
@@ -1491,12 +1999,12 @@ void UpdateStatus(bool rebuildMap)
     {
         swprintf_s(buf, L"%zu displays selected, not split", panels.size());
     }
-    SetWindowTextW(Ctl(IDC_DISPLAY), buf);
+    SetText(IDC_DISPLAY, buf);
 
     const wchar_t* split = g.splitActive ? L"Active"
                          : g.running    ? L"Running, waiting for the display"
                                         : L"Off";
-    SetWindowTextW(Ctl(IDC_SPLIT), split);
+    SetText(IDC_SPLIT, split);
 
     SetWindowTextW(Ctl(IDC_INSTALL), (!driver || !installedCurrent) ? L"Install now" : L"Reinstall");
     SetWindowTextW(Ctl(IDC_UPDATE), g.updateInfo.hasUpdate ? (L"Upgrade " + g.updateInfo.tag).c_str() : L"Check update");
@@ -1695,7 +2203,7 @@ void StartUpdateCheck(bool manual, bool promptUpgrade)
     g.checkingUpdate = true;
     g.manualUpdateCheck = manual;
     g.promptOnUpdateFound = promptUpgrade;
-    if (manual) SetWindowTextW(Ctl(IDC_UPDATE_INFO), L"Checking GitHub Releases for updates...");
+    if (manual) SetText(IDC_UPDATE_INFO, L"Checking GitHub Releases for updates...");
     EnableWindow(Ctl(IDC_UPDATE), FALSE);
     std::thread([] {
         UpdateInfo info = CheckForGitHubUpdate();
@@ -1840,6 +2348,156 @@ void InitLayoutControls()
     SendMessageW(n, CB_SETCURSEL, 0, 0);
 }
 
+// Sizes the window for the monitor it is on. It is as large as the user made it, or else as wide as it
+// opens and as tall as its content, but never larger than the work area: on a small display it gets
+// narrower and its cards rearrange, and on a larger one it gets its size back. It is laid out at the
+// monitor's DPI; only where not even the smallest layout fits is everything drawn smaller (window_fit.h).
+// Runs when the displays or the work area change and when the window is shown or restored: Windows
+// minimizes it when its display goes away, which a split restart does to a split region.
+// `byUser`: the user has just put the window there, so it keeps the size it has if the display holds it.
+// With a DPI change, `windowDpi` is the new DPI and `suggested` the rectangle Windows proposes for it.
+void FitWindow(bool byUser = false, UINT windowDpi = 0, const RECT* suggested = nullptr)
+{
+    if (IsIconic(g.wnd)) return;
+    if (!windowDpi) windowDpi = GetDpiForWindow(g.wnd);
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(suggested ? MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST) : MonitorFromWindow(g.wnd, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT frame{};
+    AdjustWindowRectExForDpi(&frame, GetWindowLongW(g.wnd, GWL_STYLE), FALSE, 0, windowDpi);
+    int frameW = frame.right - frame.left, frameH = frame.bottom - frame.top;
+    int availW = mi.rcWork.right - mi.rcWork.left - frameW, availH = mi.rcWork.bottom - mi.rcWork.top - frameH;
+    UINT dpi = FitLayoutDpi(windowDpi, kMinClientW, kMinClientH, availW, availH);
+    if (dpi != g.dpi)
+    {
+        g.dpi = dpi;
+        ApplyFonts();
+    }
+    if (IsZoomed(g.wnd))
+    {
+        Layout();
+        return;
+    }
+
+    RECT now;
+    GetWindowRect(g.wnd, &now);
+    const RECT& from = suggested ? *suggested : now;
+    int cw, ch;
+    if (byUser)
+    {
+        cw = std::min((int)(from.right - from.left) - frameW, availW);
+        ch = std::min((int)(from.bottom - from.top) - frameH, availH);
+    }
+    else
+    {
+        int wantH = MulDiv(g.wantH, g.dpi, g.wantDpi);
+        cw = std::min(MulDiv(g.wantW, g.dpi, g.wantDpi), availW);
+        ch = std::min(g.userSized ? wantH : std::max(wantH, ContentClientHeight(cw)), availH);
+    }
+    int w = std::max(cw, S(kMinClientW)) + frameW, h = std::max(ch, S(kMinClientH)) + frameH;
+    int x = from.left, y = from.top;
+    bool resized = w != now.right - now.left || h != now.bottom - now.top;
+    if (!g.moving && (resized || !byUser))
+    {
+        // Whole on the display, unless the user is dragging it (it stays under the cursor) or has
+        // dropped it partly off the display at a size that needs no change.
+        x = KeepInside(x, w, mi.rcWork.left, mi.rcWork.right);
+        y = KeepInside(y, h, mi.rcWork.top, mi.rcWork.bottom);
+    }
+    if (resized || x != now.left || y != now.top)
+    {
+        bool outer = g.fitting; // the move can cross to a monitor with another DPI, which fits again from inside it
+        g.fitting = true;
+        SetWindowPos(g.wnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        g.fitting = outer;
+    }
+    if (!resized) Layout(); // a new size lays out by itself; the DPI may have changed without one
+}
+
+// Paints the cards. The pane's children are the controls on them.
+void PaintCards(HWND pane, HDC dc)
+{
+    RECT rc;
+    GetClientRect(pane, &rc);
+    FillRect(dc, &rc, g.bgBrush ? g.bgBrush : GetSysColorBrush(COLOR_3DFACE));
+    HPEN pen = CreatePen(PS_SOLID, 1, CardEdgeColor());
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, g.cardBrush ? g.cardBrush : GetSysColorBrush(COLOR_WINDOW));
+    for (auto& c : g.cards) RoundRect(dc, c.left, c.top - g.scrollY, c.right, c.bottom - g.scrollY, S(12), S(12));
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+// The pane holds the controls of the tabs and scrolls them. What they send goes on to the window.
+LRESULT CALLBACK PaneProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_COMMAND:
+    case WM_NOTIFY:
+    case WM_DRAWITEM:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: return SendMessageW(g.wnd, msg, wp, lp);
+    case WM_ERASEBKGND:
+        PaintCards(wnd, (HDC)wp);
+        return 1;
+    case WM_VSCROLL:
+    {
+        SCROLLINFO si{ sizeof(si), SIF_ALL };
+        GetScrollInfo(wnd, SB_VERT, &si);
+        int y = g.scrollY;
+        switch (LOWORD(wp))
+        {
+        case SB_LINEUP: y -= S(40); break;
+        case SB_LINEDOWN: y += S(40); break;
+        case SB_PAGEUP: y -= (int)si.nPage; break;
+        case SB_PAGEDOWN: y += (int)si.nPage; break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: y = si.nTrackPos; break;
+        case SB_TOP: y = 0; break;
+        case SB_BOTTOM: y = si.nMax; break;
+        }
+        ScrollTo(y);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        ScrollTo(g.scrollY - GET_WHEEL_DELTA_WPARAM(wp) * S(60) / WHEEL_DELTA);
+        return 0;
+    }
+    return DefWindowProcW(wnd, msg, wp, lp);
+}
+
+// Makes a combo box's list as wide as its longest entry needs: in a narrow card the box cuts its entries short.
+void WidenDropList(HWND combo)
+{
+    HDC dc = GetDC(combo);
+    HGDIOBJ old = SelectObject(dc, (HFONT)SendMessageW(combo, WM_GETFONT, 0, 0));
+    int count = (int)SendMessageW(combo, CB_GETCOUNT, 0, 0), widest = 0;
+    wchar_t text[256];
+    for (int i = 0; i < count; ++i)
+    {
+        if (SendMessageW(combo, CB_GETLBTEXTLEN, i, 0) >= (LRESULT)std::size(text)) continue;
+        SendMessageW(combo, CB_GETLBTEXT, i, (LPARAM)text);
+        SIZE size{};
+        GetTextExtentPoint32W(dc, text, (int)wcslen(text), &size);
+        widest = std::max(widest, (int)size.cx);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(combo, dc);
+    SendMessageW(combo, CB_SETDROPPEDWIDTH, widest + S(12) + GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(combo)), 0);
+}
+
+// The background of a control, set into `dc`: the card under the controls of a tab, else the window.
+HBRUSH BackBrush(HWND ctl, HDC dc)
+{
+    bool card = GetParent(ctl) == g.pane;
+    SetBkColor(dc, card ? CardColor() : BgColor());
+    HBRUSH brush = card ? g.cardBrush : g.bgBrush;
+    return brush ? brush : GetSysColorBrush(card ? COLOR_WINDOW : COLOR_3DFACE);
+}
+
 LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -1848,12 +2506,21 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         g.wnd = wnd;
         g.dpi = GetDpiForWindow(wnd);
+        g.wantW = kDefaultClientW;
+        g.wantH = kDefaultClientH;
         for (auto& it : kItems)
-            CreateWindowExW(0, it.cls, it.text, WS_CHILD | WS_VISIBLE | it.style, 0, 0, 10, 10, wnd, (HMENU)(INT_PTR)it.id, nullptr, nullptr);
+        {
+            // The cards' controls are children of the pane, which stands where they are in the tab order.
+            if (!OutsidePane(it) && !g.pane)
+                g.pane = CreateWindowExW(WS_EX_CONTROLPARENT, kPaneClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_VSCROLL, 0, 0, 10, 10, wnd,
+                    nullptr, nullptr, nullptr);
+            CreateWindowExW(0, it.cls, it.text, WS_CHILD | WS_VISIBLE | it.style, 0, 0, 10, 10, OutsidePane(it) ? wnd : g.pane,
+                (HMENU)(INT_PTR)it.id, nullptr, nullptr);
+        }
         SetWindowTextW(Ctl(IDC_VERSION), L"v" _CRT_WIDE(SPLITDISPLAY_VERSION));
         SetWindowTextW(Ctl(IDC_FILES_PATH), DataDir().c_str());
         CreateTips();
-        Layout();
+        ApplyFonts();
         ShowTab(kTabDisplays);
         ApplyTheme();
         InitLayoutControls();
@@ -1881,27 +2548,76 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             KillTimer(wnd, kTimer);
         }
+        if ((flags & SWP_SHOWWINDOW) && !g.fitting) FitWindow(); // the displays may have changed while it was in the tray
         break;
     }
-    case WM_DPICHANGED:
+    case WM_GETMINMAXINFO:
     {
-        g.dpi = HIWORD(wp);
-        auto* r = (RECT*)lp;
-        SetWindowPos(wnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
-        Layout();
-        InvalidateCanvas();
+        if (!g.wnd) break; // arrives before WM_CREATE
+        RECT frame{};
+        AdjustWindowRectExForDpi(&frame, GetWindowLongW(wnd, GWL_STYLE), FALSE, 0, GetDpiForWindow(wnd));
+        ((MINMAXINFO*)lp)->ptMinTrackSize = { S(kMinClientW) + frame.right - frame.left, S(kMinClientH) + frame.bottom - frame.top };
         return 0;
     }
+    case WM_SIZE:
+        if (wp == SIZE_MINIMIZED)
+        {
+            g.minimized = true;
+        }
+        else if (g.minimized)
+        {
+            g.minimized = false;
+            FitWindow(); // the displays may have changed while it was minimized
+        }
+        else
+        {
+            Layout();
+        }
+        return 0;
+    case WM_ENTERSIZEMOVE:
+        g.moving = true;
+        g.sizing = false;
+        break;
+    case WM_SIZING:
+        g.sizing = true;
+        break;
+    case WM_EXITSIZEMOVE:
+        g.moving = false;
+        if (g.sizing && !IsZoomed(wnd))
+        {
+            // Resized by hand: the size to come back to.
+            RECT rc;
+            GetClientRect(wnd, &rc);
+            g.userSized = true;
+            g.wantW = rc.right;
+            g.wantH = rc.bottom;
+            g.wantDpi = g.dpi;
+        }
+        FitWindow(true);
+        break;
+    case WM_DPICHANGED:
+        FitWindow(g.moving, HIWORD(wp), (RECT*)lp);
+        return 0;
+    case WM_MOUSEWHEEL:
+        ScrollTo(g.scrollY - GET_WHEEL_DELTA_WPARAM(wp) * S(60) / WHEEL_DELTA);
+        return 0;
+    case WM_APP_RELAYOUT:
+        g.relayout = false;
+        Layout();
+        return 0;
     case WM_TIMER:
         if (g.busy || g.dragging) return 0;
         if (wp == kUpdateTimer) StartUpdateCheck(false, false);
         else UpdateStatus(++g.tick % 5 == 0);
         return 0;
     case WM_DISPLAYCHANGE:
+        FitWindow();
+        [[fallthrough]];
     case WM_DEVICECHANGE:
         if (!g.busy && !g.dragging) UpdateStatus(true);
         return 0;
     case WM_SETTINGCHANGE:
+        if (wp == SPI_SETWORKAREA) FitWindow();
         if (lp && wcscmp((const wchar_t*)lp, L"ImmersiveColorSet") == 0) ApplyTheme();
         return 0;
     case WM_SETCURSOR:
@@ -1949,7 +2665,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             std::lock_guard lk(g.progressMutex);
             text = g.progressText;
         }
-        SetWindowTextW(Ctl(IDC_UPDATE_INFO), text.c_str());
+        SetText(IDC_UPDATE_INFO, text.c_str());
         return 0;
     }
     case WM_APP_INSTALLER_LAUNCHED:
@@ -1970,7 +2686,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             std::wstring banner = (info.isMajorOrMinor ? L"Major update " : L"New release ") + info.tag +
                                   L" is available on GitHub: 'Upgrade " + info.tag + L"' on the General tab installs it.";
-            SetWindowTextW(Ctl(IDC_UPDATE_INFO), banner.c_str());
+            SetText(IDC_UPDATE_INFO, banner.c_str());
             if (g.promptOnUpdateFound)
             {
                 g.promptOnUpdateFound = false;
@@ -1996,13 +2712,13 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             g.manualUpdateCheck = false;
             g.promptOnUpdateFound = false;
             if (!info.ok)
-                SetWindowTextW(Ctl(IDC_UPDATE_INFO), (L"Update check failed: " + info.error).c_str());
+                SetText(IDC_UPDATE_INFO, (L"Update check failed: " + info.error).c_str());
             else
-                SetWindowTextW(Ctl(IDC_UPDATE_INFO), L"You are on the latest release (v" _CRT_WIDE(SPLITDISPLAY_VERSION) L").");
+                SetText(IDC_UPDATE_INFO, L"You are on the latest release (v" _CRT_WIDE(SPLITDISPLAY_VERSION) L").");
         }
         else if (g.problem)
         {
-            SetWindowTextW(Ctl(IDC_UPDATE_INFO), L"Click 'Install now' on the Displays tab to sign and install the virtual display driver.");
+            SetText(IDC_UPDATE_INFO, L"Click 'Install now' on the Displays tab to sign and install the virtual display driver.");
         }
         return 0;
     }
@@ -2017,7 +2733,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (!err.empty())
         {
-            SetWindowTextW(Ctl(IDC_UPDATE_INFO), err.c_str());
+            SetText(IDC_UPDATE_INFO, err.c_str());
             MessageBoxW(wnd, err.c_str(), L"SplitDisplay", MB_ICONWARNING);
         }
         if (g.autostartFailed)
@@ -2041,9 +2757,8 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CTLCOLORBTN:
     {
         HDC dc = (HDC)wp;
-        SetBkColor(dc, BgColor());
         SetTextColor(dc, TextColor());
-        return (LRESULT)(g.bgBrush ? g.bgBrush : GetSysColorBrush(COLOR_WINDOW));
+        return (LRESULT)BackBrush((HWND)lp, dc);
     }
     case WM_CTLCOLORSTATIC:
     {
@@ -2055,7 +2770,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             SetTextColor(dc, MutedTextColor());
             return (LRESULT)(g.inputBrush ? g.inputBrush : GetSysColorBrush(COLOR_WINDOW));
         }
-        SetBkColor(dc, BgColor());
+        HBRUSH back = BackBrush((HWND)lp, dc);
         SetTextColor(dc, TextColor());
         if (id == IDC_SPLIT)
             SetTextColor(dc, g.splitActive ? (g.dark ? RGB(0x6C, 0xC8, 0x6C) : RGB(0x10, 0x7C, 0x10)) : TextColor());
@@ -2069,7 +2784,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             SetTextColor(dc, MutedTextColor());
         else if (id == IDC_AUTOSTART_L && !IsWindowEnabled(Ctl(IDC_AUTOSTART)))
             SetTextColor(dc, MutedTextColor());
-        return (LRESULT)(g.bgBrush ? g.bgBrush : GetSysColorBrush(COLOR_WINDOW));
+        return (LRESULT)back;
     }
     case WM_DRAWITEM:
     {
@@ -2087,6 +2802,11 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case WM_COMMAND:
+        if (HIWORD(wp) == CBN_DROPDOWN)
+        {
+            const Item* it = FindItem(LOWORD(wp));
+            if (it && wcscmp(it->cls, WC_COMBOBOX) == 0) WidenDropList((HWND)lp);
+        }
         switch (LOWORD(wp))
         {
         case IDC_TAB_DISPLAYS:
@@ -2214,6 +2934,10 @@ int RunGui()
     cc.lpfnWndProc = MapProc;
     cc.lpszClassName = kMapClass;
     RegisterClassExW(&cc);
+    cc.style = 0;
+    cc.lpfnWndProc = PaneProc;
+    cc.lpszClassName = kPaneClass;
+    RegisterClassExW(&cc);
 
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.lpfnWndProc = WndProc;
@@ -2232,14 +2956,16 @@ int RunGui()
     UINT dpiX = 96, dpiY = 96;
     GetDpiForMonitor(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
     g.dpi = dpiX;
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT r{ 0, 0, S(kClientW), S(kClientH) };
+    DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    RECT r{ 0, 0, S(kDefaultClientW), S(kDefaultClientH) };
     AdjustWindowRectExForDpi(&r, style, FALSE, 0, g.dpi);
     HWND wnd = CreateWindowExW(0, kGuiWindowClass, L"SplitDisplay", style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
         nullptr, nullptr, inst, nullptr);
+    FitWindow();
     ShowWindow(wnd, SW_SHOWNORMAL);
 
     MSG msg;
+    HWND focus = nullptr;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
         // Ctrl+Tab and Ctrl+Shift+Tab go through the tabs, as in a property sheet.
@@ -2248,9 +2974,19 @@ int RunGui()
             NextTab((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
             continue;
         }
-        if (IsDialogMessageW(wnd, &msg)) continue;
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+        // While the pane scrolls, the wheel scrolls it over its controls too: a combo box would change its choice.
+        if (msg.message == WM_MOUSEWHEEL && IsChild(g.pane, msg.hwnd) && (GetWindowLongW(g.pane, GWL_STYLE) & WS_VSCROLL)) msg.hwnd = g.pane;
+        if (!IsDialogMessageW(wnd, &msg))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        // A control that got the focus by the keyboard may be scrolled out of view.
+        if (HWND now = GetFocus(); now != focus)
+        {
+            focus = now;
+            if (now && IsChild(g.pane, now)) Reveal(now);
+        }
     }
     CloseHandle(single);
     return 0;

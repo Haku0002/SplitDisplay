@@ -163,7 +163,9 @@ key safe, or delete it from `CurrentUser\My` once the driver is installed.
 
 Start `splitdisplay.exe` without arguments (the installer opens it for you) to get the settings window. It has four
 tabs (`Ctrl+Tab` goes through them); splitting a display needs only the first. Resting the mouse on an option shows
-what it does.
+what it does. The window can be resized: the groups of a tab stand side by side while there is room, go underneath
+each other in a narrow window and scroll in a short one, so it also fits a display as narrow as a 320-pixel split
+region.
 
 **Displays** tab:
 
@@ -176,7 +178,7 @@ what it does.
   Settings is remembered.
 - **Main display**: which split monitor of the picked display is the Windows primary display (taskbar clock,
   notifications, sign-in prompts). *Chosen by Windows* leaves it alone. Making a split monitor the primary one in
-  Windows Settings works too and is remembered.
+  Windows Settings works too and is remembered. The layout preview marks it with "Main".
 - **Layout editor**: a live preview of the display picked on the map. Edits are a draft until you press *Apply
   layout*, which saves that display's layout (adding it to the split if needed) and restarts a running split.
   - *Presets*: top/bottom, left/right, 2 x 2, top + bottom halved, three rows, three columns.
