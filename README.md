@@ -167,20 +167,20 @@ what it does. The window can be resized: the groups of a tab stand side by side 
 each other in a narrow window and scroll in a short one, so it also fits a display as narrow as a 320-pixel split
 region.
 
-**Displays** tab:
+**Displays** tab. What you change here is a draft for each display until you press *Apply*: it saves the changes
+of all displays and restarts a running split once. *Discard changes* drops them.
 
 - **Status**: driver, display and split state. While the driver is missing, *Install now* is offered next to it.
 - **Displays**: a map of all connected displays at their desktop positions (name, resolution, connector). Click a
   display to edit its layout; *Split this display* / *Don't split this display* adds it to or removes it from the
-  split. Displays that are not split are left where they are.
+  split, and so does cutting it or undoing its last cut. Displays that are not split are left where they are.
 - **Start / Stop split**.
 - **Refresh rate** switches the whole display like Windows Settings does. Per-region display scaling set in Windows
   Settings is remembered.
 - **Main display**: which split monitor of the picked display is the Windows primary display (taskbar clock,
   notifications, sign-in prompts). *Chosen by Windows* leaves it alone. Making a split monitor the primary one in
   Windows Settings works too and is remembered. The layout preview marks it with "Main".
-- **Layout editor**: a live preview of the display picked on the map. Edits are a draft until you press *Apply
-  layout*, which saves that display's layout (adding it to the split if needed) and restarts a running split.
+- **Layout editor**: a live preview of the display picked on the map.
   - *Presets*: top/bottom, left/right, 2 x 2, top + bottom halved, three rows, three columns.
   - *Equal split*: click a region, pick rows or columns and a count (2 to 8), press *Cut*. Every piece can be cut
     again.

@@ -7,10 +7,12 @@ Release 0.6.0 was replaced by 0.6.1 on the day it came out and its downloads wer
 
 Only the settings window changed. Checked with the unit tests, with the window at 320, 480, 640, 900 and 1280
 pixels wide (on no tab a control out of the window sideways or over another; every control of the Displays tab
-reached with the Tab key) and with a split on hardware in window mode whose primary region was switched between
-1280 and 640 pixels wide: on the 640-pixel region the window was 640 pixels wide with its cards in two rows,
-whether it was open while the region shrank, started on it, minimized or closed to the tray meanwhile, and on
-the 1280-pixel region and after the split stopped it had its usual size again.
+reached with the Tab key) and with two runs on hardware in window mode. In one the primary region was switched
+between 1280 and 640 pixels wide: on the 640-pixel region the window was 640 pixels wide with its cards in two
+rows, whether it was open while the region shrank, started on it, minimized or closed to the tray meanwhile, and
+on the 1280-pixel region and after the split stopped it had its usual size again. In the other two displays were
+split: choosing a refresh rate for each wrote and restarted nothing, one *Apply* saved both and restarted the
+split once, and undoing the last cut of one display and applying left that display whole and the other split.
 
 - The settings window adapts to its size (issue #3). It was 900 pixels wide at 100 % scaling and could not be
   resized, so it did not fit a smaller display: when the primary display became a split region 640 pixels wide,
@@ -18,9 +20,18 @@ the 1280-pixel region and after the split stopped it had its usual size again.
   or left it at full width, hanging over the edge of the display. The window can now be resized and maximized.
   Each tab is a set of cards that stand side by side while there is room and go underneath each other when there
   is not, and the cards scroll when the window is too short for them. Text keeps its size. On the Displays tab,
-  *Start split*, *Stop split*, *Discard changes* and *Apply layout* are in a bar at the bottom that does not
+  *Start split*, *Stop split*, *Discard changes* and *Apply* are in a bar at the bottom that does not
   scroll away. The window opens as wide as before, or as wide as its display allows, and follows when the
   displays change, when it is dropped on another display and when it is opened from the tray or restored.
+- One *Apply* for the Displays tab (it was *Apply layout*). *Refresh rate*, *Main display* and *Split this
+  display* / *Don't split this display* took effect at once and restarted a running split each time; with
+  several displays that was a restart per change. They now belong to a draft kept for each display, like the
+  layout, also while another display is picked. *Apply* saves the drafts of all displays and restarts a running
+  split once; *Discard changes* drops them all.
+- Fixed: a display whose last cut was undone could not be saved; *Apply layout* stayed greyed out. A display
+  without a cut is now one that is not split, and that can be applied. The other displays keep their settings.
+- A display that is not split no longer counts as an unsaved change by itself: there is something to apply
+  once it is cut or *Split this display* is pressed.
 - The layout preview marks the split monitor chosen as *Main display* with "Main", in the colour of the
   selection. Nothing is marked while the choice is *Chosen by Windows*.
 - The narrowest layout is 240 wide at 100 % scaling, which is what a display region 320 pixels wide holds at

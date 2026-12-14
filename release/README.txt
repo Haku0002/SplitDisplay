@@ -20,7 +20,7 @@ Use
                C:\Program Files\SplitDisplay\splitdisplay.exe  (opens after install)
   Layout editor: pick a preset, or click a region and cut it into equal rows or
                columns; drag a split line or type its exact position. Nothing
-               changes until you press "Apply layout".
+               changes until you press "Apply".
   Emergency exit (restores the single display):  Ctrl+Alt+Shift+F12
   Logs:        C:\ProgramData\SplitDisplay\
 

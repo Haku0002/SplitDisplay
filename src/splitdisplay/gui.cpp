@@ -4,8 +4,9 @@
 // Settings window, shown when splitdisplay.exe is started without arguments.
 //
 // Four tabs under the title:
-//   Displays  status, the displays to split, start/stop, and the layout editor. Edits go to a
-//             draft shown in the preview; "Apply layout" saves it and restarts a running split.
+//   Displays  status, the displays to split, start/stop, and the layout editor. What is changed
+//             there (which displays are split, layout, refresh rate, main display) is a draft for
+//             each display; "Apply" saves all of them and restarts a running split once.
 //   General   start at sign-in, updates, install / uninstall.
 //   Advanced  the display method and the window-mode options of config.ini.
 //   Debug     logs, frame statistics, a timed test split, restoring the displays.
@@ -39,6 +40,7 @@
 #include "log.h"
 #include "names.h"
 #include "panel.h"
+#include "panel_edit.h"
 #include "session.h"
 #include "shm.h"
 #include "topology.h"
@@ -160,6 +162,16 @@ struct MapItem
     int first = 0;
 };
 
+// What the Displays tab holds for one display: as config.ini has it, or as changed and not applied yet.
+struct Draft
+{
+    bool split = false;         // in the split list
+    std::wstring layout;        // SerializeLayout() text of the normalized layout
+    int refreshMilliHz = 0;     // 0: Windows' setting
+    int primary = 0;            // 1-based split monitor that is the main display; 0: Windows chooses
+    bool primaryChosen = false; // the user picked `primary` here
+};
+
 struct Ui
 {
     HWND wnd = nullptr;
@@ -210,10 +222,12 @@ struct Ui
     std::vector<int> modes;       // display methods listed on the Advanced tab (enum Mode)
     std::vector<int> cursorRates; // cursor rates listed there
 
-    // layout editor
+    // layout editor: the picked display's draft. `draft` is its layout as a tree, `edit` the rest.
     int panelW = 2560, panelH = 2880;
     LayoutNode draft;
-    std::wstring applied; // serialized layout in config.ini
+    Draft edit;
+    // The displays whose draft differs from config.ini, by device path. Apply saves them all.
+    std::vector<std::pair<std::wstring, Draft>> drafts;
     std::optional<NodePath> selRegion;
     std::optional<LayoutSplitter> selSplitter;
     bool dragging = false;
@@ -314,7 +328,7 @@ const Item kItems[] = {
     { IDC_START, WC_BUTTON, L"Start split", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
     { IDC_STOP, WC_BUTTON, L"Stop split", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
     { IDC_LAYOUT_DISCARD, WC_BUTTON, L"Discard changes", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
-    { IDC_LAYOUT_APPLY, WC_BUTTON, L"Apply layout", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
+    { IDC_LAYOUT_APPLY, WC_BUTTON, L"Apply", BS_PUSHBUTTON | WS_TABSTOP, 0, kTabDisplays },
     { IDC_FOOT_LINE, WC_STATIC, L"", SS_OWNERDRAW, 0, kEveryTab },
     { IDC_UPDATE_INFO, WC_STATIC, L"", SS_LEFT, 3, kEveryTab },
 };
@@ -441,6 +455,10 @@ const Tip kTips[] = {
         L"Looks on GitHub for a newer release; this also happens when the window starts and every six hours. An upgrade is downloaded, "
         L"verified and installed in place." },
     { IDC_LINK, 0, L"Source code, releases and the issue tracker." },
+    { IDC_LAYOUT_APPLY, 0,
+        L"Saves what was changed for every display: which ones are split, their layouts, refresh rates and the main display. A running "
+        L"split restarts once." },
+    { IDC_LAYOUT_DISCARD, 0, L"Drops the unsaved changes of every display." },
     { IDC_MODE, IDC_MODE_L,
         L"Exclusive mode takes the display off the desktop and draws on it directly; only some Windows editions allow that (Enterprise, "
         L"Pro for Workstations).\nWindow mode leaves the display on the desktop and covers it with a window.\nChanging this restarts a "
@@ -1159,12 +1177,86 @@ std::vector<MapItem> BuildMap()
     return items;
 }
 
-const MapItem* PickedItem()
+const MapItem* ItemFor(const std::wstring& path)
 {
     for (auto& m : g.map)
-        if (_wcsicmp(m.target.monitorDevicePath.c_str(), g.pick.c_str()) == 0) return &m;
+        if (_wcsicmp(m.target.monitorDevicePath.c_str(), path.c_str()) == 0) return &m;
     return nullptr;
 }
+
+const MapItem* PickedItem()
+{
+    return ItemFor(g.pick);
+}
+
+#pragma region Drafts
+
+Draft* FindDraft(const std::wstring& path)
+{
+    for (auto& [p, d] : g.drafts)
+        if (_wcsicmp(p.c_str(), path.c_str()) == 0) return &d;
+    return nullptr;
+}
+
+// A layout as the editor and config.ini write it: normalized for the display it is for.
+std::wstring LayoutText(LayoutNode n, int w, int h)
+{
+    NormalizeLayout(n, w, h);
+    return SerializeLayout(n);
+}
+
+// What config.ini (g.panels) has for a display. One that is not split gets the default halves as its
+// layout, which is what "Split this display" starts from.
+Draft ConfigDraft(const MapItem& m)
+{
+    int w = (int)m.target.width, h = (int)m.target.height;
+    int idx = ConfigIndex(g.panels, m.target);
+    Draft d;
+    d.split = idx >= 0;
+    LayoutNode n;
+    if (idx < 0 || g.panels[idx].layout.empty() || !ParseLayout(g.panels[idx].layout, n)) n = DefaultLayout(w, h);
+    d.layout = LayoutText(n, w, h);
+    if (idx >= 0)
+    {
+        d.refreshMilliHz = g.panels[idx].refreshMilliHz;
+        d.primary = g.panels[idx].primary >= 1 && g.panels[idx].primary <= CountRegions(n) ? g.panels[idx].primary : 0;
+    }
+    return d;
+}
+
+// Whether two drafts ask for the same. The settings of a display that is not split do not count.
+bool SameDraft(const Draft& a, const Draft& b)
+{
+    return a.split == b.split && (!a.split || (a.layout == b.layout && a.refreshMilliHz == b.refreshMilliHz && a.primary == b.primary));
+}
+
+// Keeps `d` as the draft of a display, or forgets its draft when `d` is what config.ini has.
+void SetDraft(const MapItem& m, const Draft& d)
+{
+    const std::wstring& path = m.target.monitorDevicePath;
+    auto it = std::find_if(g.drafts.begin(), g.drafts.end(), [&](auto& e) { return _wcsicmp(e.first.c_str(), path.c_str()) == 0; });
+    if (SameDraft(d, ConfigDraft(m)))
+    {
+        if (it != g.drafts.end()) g.drafts.erase(it);
+    }
+    else if (it != g.drafts.end())
+    {
+        it->second = d;
+    }
+    else
+    {
+        g.drafts.push_back({ path, d });
+    }
+}
+
+// Whether a display is split once the drafts are applied.
+bool WillSplit(const MapItem& m)
+{
+    const Draft* d = FindDraft(m.target.monitorDevicePath);
+    return d ? d->split : ConfigIndex(g.panels, m.target) >= 0;
+}
+
+#pragma endregion
 
 struct MapTransform
 {
@@ -1210,13 +1302,12 @@ void PaintMap(HWND canvas, HDC dc)
         DrawTextW(mem, L"No displays found", -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     auto tf = MapTransformFor(canvas);
-    const auto& panels = g.panels; // cached by UpdateStatus; painting must not hit the INI file
     for (auto& m : g.map)
     {
         RECT r = tf.ToCanvas(m.desk);
         InflateRect(&r, -S(2), -S(2));
         bool picked = _wcsicmp(m.target.monitorDevicePath.c_str(), g.pick.c_str()) == 0;
-        bool selected = ConfigIndex(panels, m.target) >= 0;
+        bool selected = WillSplit(m); // from the drafts and g.panels, cached by UpdateStatus: painting must not hit the INI file
         HBRUSH fill = CreateSolidBrush(picked ? (g.dark ? RGB(0x2D, 0x4A, 0x66) : RGB(0xCC, 0xE4, 0xF7)) : (g.dark ? RGB(0x3A, 0x3A, 0x3A) : RGB(0xFF, 0xFF, 0xFF)));
         FillRect(mem, &r, fill);
         DeleteObject(fill);
@@ -1250,18 +1341,17 @@ void PaintMap(HWND canvas, HDC dc)
     DeleteDC(mem);
 }
 
-void LoadDraftFromConfig();
+void LoadEditor();
 void UpdateRefreshControl();
 void UpdatePrimaryControl();
 
 void UpdatePick()
 {
     const MapItem* m = PickedItem();
+    if (g.pick != g.editing) LoadEditor(); // the editor follows the picked display
     SetText(IDC_PICK_INFO, m ? Describe(m->target).c_str() : L"Click a display above.");
-    bool selected = m && ConfigIndex(g.panels, m->target) >= 0;
-    SetWindowTextW(Ctl(IDC_PICK), selected ? L"Don't split this display" : L"Split this display");
+    SetWindowTextW(Ctl(IDC_PICK), m && g.edit.split ? L"Don't split this display" : L"Split this display");
     EnableWindow(Ctl(IDC_PICK), m && !g.busy);
-    if (g.pick != g.editing) LoadDraftFromConfig(); // the editor follows the picked display
     InvalidateRect(Ctl(IDC_MAP), nullptr, FALSE);
 }
 
@@ -1436,13 +1526,14 @@ void InvalidateCanvas()
 void UpdateLayoutControls()
 {
     int regions = CountRegions(g.draft);
-    bool dirty = SerializeLayout(g.draft) != g.applied;
-    wchar_t buf[160];
-    swprintf_s(buf, L"%d region%s, %dx%d panel%s", regions, regions == 1 ? L"" : L"s", g.panelW, g.panelH,
-        dirty ? L"\nUnsaved changes" : L"");
+    size_t pending = g.drafts.size(); // displays with unsaved changes
+    wchar_t buf[160], note[64] = L"";
+    if (pending == 1) wcscpy_s(note, L"\nUnsaved changes");
+    else if (pending) swprintf_s(note, L"\nUnsaved changes (%zu displays)", pending);
+    swprintf_s(buf, L"%d region%s, %dx%d panel%s", regions, regions == 1 ? L"" : L"s", g.panelW, g.panelH, note);
     SetWindowTextW(Ctl(IDC_LAYOUT_STATE), buf);
-    EnableWindow(Ctl(IDC_LAYOUT_APPLY), dirty && !g.busy && regions >= 2);
-    EnableWindow(Ctl(IDC_LAYOUT_DISCARD), dirty && !g.busy);
+    EnableWindow(Ctl(IDC_LAYOUT_APPLY), pending && !g.busy);
+    EnableWindow(Ctl(IDC_LAYOUT_DISCARD), pending && !g.busy);
 
     auto regs = ResolveLayout(g.draft, g.panelW, g.panelH);
     if (g.selRegion)
@@ -1497,15 +1588,41 @@ void RefreshSelectedSplitter()
     g.selSplitter.reset();
 }
 
+// The controls that show the picked display's draft, after it changed.
+void UpdateDraftControls()
+{
+    const MapItem* m = PickedItem();
+    SetWindowTextW(Ctl(IDC_PICK), m && g.edit.split ? L"Don't split this display" : L"Split this display");
+    UpdateRefreshControl();
+    UpdatePrimaryControl();
+    UpdateLayoutControls();
+    InvalidateCanvas();
+    InvalidateRect(Ctl(IDC_MAP), nullptr, FALSE);
+}
+
+// After the layout in the editor may have changed. A change makes the display one that is split when
+// the layout has a cut, and one that is not when its last cut was undone.
 void LayoutChanged()
 {
     RefreshSelectedSplitter();
+    const MapItem* m = PickedItem();
+    std::wstring text = LayoutText(g.draft, g.panelW, g.panelH);
+    if (m && text != g.edit.layout)
+    {
+        int regions = CountRegions(g.draft);
+        g.edit.layout = text;
+        g.edit.split = regions >= 2;
+        if (g.edit.primary > regions) g.edit.primary = 0; // that split monitor is gone
+        SetDraft(*m, g.edit);
+        UpdateDraftControls();
+        return;
+    }
     UpdateLayoutControls();
     InvalidateCanvas();
 }
 
-// Loads the picked display's layout (or the default halves) into the editor.
-void LoadDraftFromConfig()
+// Shows the picked display in the editor: its draft, or what config.ini has for it.
+void LoadEditor()
 {
     g.editing = g.pick;
     const MapItem* m = PickedItem();
@@ -1516,22 +1633,32 @@ void LoadDraftFromConfig()
         RequestLayout(); // the preview is as tall as the proportions of the display need
     }
     g.panels = LoadPanels();
-    const auto& panels = g.panels;
-    int idx = m ? ConfigIndex(panels, m->target) : -1;
-    g.applied = idx >= 0 ? panels[idx].layout : L"";
+    const Draft* kept = m ? FindDraft(m->target.monitorDevicePath) : nullptr;
+    g.edit = kept ? *kept : m ? ConfigDraft(*m) : Draft{};
     LayoutNode n;
-    if (g.applied.empty() || !ParseLayout(g.applied, n)) n = DefaultLayout(g.panelW, g.panelH);
+    if (g.edit.layout.empty() || !ParseLayout(g.edit.layout, n)) n = DefaultLayout(g.panelW, g.panelH);
     NormalizeLayout(n, g.panelW, g.panelH);
     g.draft = n;
-    // A split display with no stored layout runs the default; a display that is not split yet
-    // stays "unsaved" so Apply adds it.
-    if (idx >= 0 && g.applied.empty()) g.applied = SerializeLayout(g.draft);
+    g.edit.layout = SerializeLayout(g.draft);
     g.selRegion.reset();
     g.selSplitter.reset();
     SendMessageW(Ctl(IDC_PRESET), CB_SETCURSEL, 0, 0);
-    LayoutChanged();
-    UpdateRefreshControl();
-    UpdatePrimaryControl();
+    RefreshSelectedSplitter();
+    UpdateDraftControls();
+}
+
+// config.ini can change while the window is open: the compositor records a main display chosen in Windows
+// Settings. A display without unsaved changes follows.
+void FollowConfig()
+{
+    const MapItem* m = PickedItem();
+    if (m && g.pick == g.editing && !FindDraft(g.pick) && !SameDraft(g.edit, ConfigDraft(*m))) LoadEditor();
+}
+
+void DiscardDrafts()
+{
+    g.drafts.clear();
+    LoadEditor();
 }
 
 struct CanvasMap
@@ -1856,19 +1983,20 @@ void OnManualSet()
     LayoutChanged();
 }
 
-// Fills the refresh-rate box for the picked display. Only meaningful for a display that is
-// in the split list (the rate is a panel setting, applied to all of its split monitors).
+// Fills the refresh-rate box for the picked display from its draft. Only meaningful for a display that
+// is (to be) split: the rate is a panel setting, applied to all of its split monitors.
 void UpdateRefreshControl()
 {
     HWND box = Ctl(IDC_REFRESH);
+    if (SendMessageW(box, CB_GETDROPPEDSTATE, 0, 0)) return; // not while the list is open
     SendMessageW(box, CB_RESETCONTENT, 0, 0);
     g.pickRatesMilli.clear();
     const MapItem* m = PickedItem();
-    int idx = m ? ConfigIndex(g.panels, m->target) : -1;
-    EnableWindow(box, idx >= 0 && !g.busy);
-    if (!m || idx < 0) return;
+    bool split = m && g.edit.split;
+    EnableWindow(box, split && !g.busy);
+    if (!split) return;
     g.pickRatesMilli = SupportedRefreshRatesMilli(m->target);
-    int current = g.panels[idx].refreshMilliHz ? g.panels[idx].refreshMilliHz : (int)lround(m->target.refreshHz * 1000);
+    int current = g.edit.refreshMilliHz ? g.edit.refreshMilliHz : (int)lround(m->target.refreshHz * 1000);
     int sel = -1;
     for (size_t i = 0; i < g.pickRatesMilli.size(); i++)
     {
@@ -1882,39 +2010,32 @@ void UpdateRefreshControl()
 void RestartIfRunning();
 void UpdateStatus(bool rebuildMap);
 
+// A refresh rate chosen for the picked display goes to its draft; Apply makes it take effect.
 void OnRefreshRate()
 {
     const MapItem* m = PickedItem();
     int sel = (int)SendMessageW(Ctl(IDC_REFRESH), CB_GETCURSEL, 0, 0);
     if (!m || sel < 0 || sel >= (int)g.pickRatesMilli.size()) return;
     int milliHz = g.pickRatesMilli[sel];
-    auto panels = LoadPanels();
-    int idx = ConfigIndex(panels, m->target);
-    if (idx < 0 || panels[idx].refreshMilliHz == milliHz) return;
-    panels[idx].refreshMilliHz = milliHz;
-    SavePanels(panels);
-    g.panels = panels;
-    Log(L"gui: refresh rate of '%s' set to %s Hz", m->target.friendlyName.c_str(), FormatHz(milliHz).c_str());
-    RestartIfRunning(); // a non-running split picks the rate up at the next start anyway
-    UpdateStatus(true);
+    // Back on the rate the display runs at, with none set in config.ini: nothing to save.
+    if (!ConfigDraft(*m).refreshMilliHz && std::abs(milliHz - (int)lround(m->target.refreshHz * 1000)) <= 100) milliHz = 0;
+    if (g.edit.refreshMilliHz == milliHz) return;
+    g.edit.refreshMilliHz = milliHz;
+    SetDraft(*m, g.edit);
+    UpdateLayoutControls();
 }
 
-// Fills the main-display box for the picked display: one of its split monitors can be the
-// Windows primary display (where the taskbar's clock and notifications are). A panel setting
-// like the refresh rate; the compositor updates it too when the primary is changed in Windows
-// Settings, so the box is kept in step with config.ini.
+// Fills the main-display box for the picked display from its draft: one of its split monitors can be
+// the Windows primary display (where the taskbar's clock and notifications are). A panel setting like
+// the refresh rate; the compositor updates it too when the primary is changed in Windows Settings, and
+// a display without unsaved changes follows config.ini (FollowConfig).
 void UpdatePrimaryControl()
 {
     HWND box = Ctl(IDC_PRIMARY);
     if (SendMessageW(box, CB_GETDROPPEDSTATE, 0, 0)) return; // not while the list is open
     const MapItem* m = PickedItem();
-    int idx = m ? ConfigIndex(g.panels, m->target) : -1;
-    int regions = 0;
-    if (idx >= 0)
-    {
-        LayoutNode n;
-        regions = CountRegions(ParseLayout(g.panels[idx].layout, n) ? n : DefaultLayout(g.panelW, g.panelH));
-    }
+    int idx = m && g.edit.split ? 0 : -1; // >= 0: the display is (to be) split
+    int regions = idx >= 0 ? CountRegions(g.draft) : 0;
     int count = idx >= 0 ? regions + 1 : 0;
     if ((int)SendMessageW(box, CB_GETCOUNT, 0, 0) != count)
     {
@@ -1922,7 +2043,7 @@ void UpdatePrimaryControl()
         if (count) SendMessageW(box, CB_ADDSTRING, 0, (LPARAM)L"Chosen by Windows");
         for (int i = 1; i <= regions; i++) SendMessageW(box, CB_ADDSTRING, 0, (LPARAM)(L"Split " + std::to_wstring(i)).c_str());
     }
-    int want = idx < 0 ? -1 : g.panels[idx].primary >= 1 && g.panels[idx].primary <= regions ? g.panels[idx].primary : 0;
+    int want = idx < 0 ? -1 : g.edit.primary >= 1 && g.edit.primary <= regions ? g.edit.primary : 0;
     if ((int)SendMessageW(box, CB_GETCURSEL, 0, 0) != want) SendMessageW(box, CB_SETCURSEL, (WPARAM)want, 0);
     EnableWindow(box, idx >= 0 && !g.busy);
     if (std::max(want, 0) != g.previewPrimary)
@@ -1932,26 +2053,30 @@ void UpdatePrimaryControl()
     }
 }
 
+// A main display chosen for the picked display goes to its draft; Apply makes it take effect.
 void OnPrimaryPiece()
 {
     const MapItem* m = PickedItem();
     int sel = (int)SendMessageW(Ctl(IDC_PRIMARY), CB_GETCURSEL, 0, 0);
-    if (!m || sel < 0) return;
-    auto panels = LoadPanels();
-    int idx = ConfigIndex(panels, m->target);
-    if (idx < 0 || panels[idx].primary == sel) return;
-    for (auto& c : panels) c.primary = 0; // a desktop has one primary display
-    panels[idx].primary = sel;
-    if (!SavePanels(panels))
+    if (!m || sel < 0 || sel == g.edit.primary) return;
+    g.edit.primary = sel;
+    g.edit.primaryChosen = true;
+    SetDraft(*m, g.edit);
+    if (sel)
     {
-        MessageBoxW(g.wnd, L"Could not save config.ini. Check write access to the SplitDisplay folder under ProgramData.", L"SplitDisplay", MB_ICONERROR);
+        // A desktop has one primary display: the other displays give that role up.
+        for (auto& other : g.map)
+        {
+            if (&other == m) continue;
+            const Draft* kept = FindDraft(other.target.monitorDevicePath);
+            Draft d = kept ? *kept : ConfigDraft(other);
+            if (!d.split || !d.primary) continue;
+            d.primary = 0;
+            d.primaryChosen = false;
+            SetDraft(other, d);
+        }
     }
-    else
-    {
-        Log(L"gui: main display of '%s' set to %s", m->target.friendlyName.c_str(), sel ? (L"split monitor " + std::to_wstring(sel)).c_str() : L"Windows' choice");
-        RestartIfRunning(); // the desktop is arranged when a session starts
-    }
-    UpdateStatus(true);
+    UpdateDraftControls();
 }
 
 #pragma endregion
@@ -1973,6 +2098,7 @@ void UpdateStatus(bool rebuildMap)
 
     g.panels = LoadPanels();
     const auto& panels = g.panels;
+    if (!g.dragging) FollowConfig();
     int splitPanels = GetPrivateProfileIntW(L"Runtime", L"panels", 0, RuntimePath().c_str());
 
     g.running = IsRunning();
@@ -2260,54 +2386,58 @@ void RestartIfRunning()
     });
 }
 
-// Adds the picked display to the split list (with the layout in the editor) or removes it.
+// "Split this display" / "Don't split this display": in the picked display's draft. A display that is to
+// be split and has no cut gets the default halves.
 void OnPick()
 {
     const MapItem* m = PickedItem();
     if (!m) return;
-    auto panels = LoadPanels();
-    int idx = ConfigIndex(panels, m->target);
-    if (idx >= 0)
+    g.edit.split = !g.edit.split;
+    if (g.edit.split && CountRegions(g.draft) < 2)
     {
-        panels.erase(panels.begin() + idx);
-        Log(L"gui: stop splitting '%s'", m->target.friendlyName.c_str());
-    }
-    else
-    {
+        g.draft = DefaultLayout(g.panelW, g.panelH);
         NormalizeLayout(g.draft, g.panelW, g.panelH);
-        PanelConfig c = ConfigFor(m->target);
-        c.layout = SerializeLayout(g.draft);
-        panels.push_back(c);
-        Log(L"gui: split '%s' with %s", m->target.friendlyName.c_str(), c.layout.c_str());
+        g.edit.layout = SerializeLayout(g.draft);
+        g.selRegion.reset();
+        g.selSplitter.reset();
     }
-    if (!SavePanels(panels)) MessageBoxW(g.wnd, L"Could not save config.ini. Check write access to the SplitDisplay folder under ProgramData.", L"SplitDisplay", MB_ICONERROR);
-    LoadDraftFromConfig();
-    RestartIfRunning();
-    UpdateStatus();
+    SetDraft(*m, g.edit);
+    UpdateDraftControls();
 }
 
-// Saves the editor's layout for the picked display (adding it to the split list if needed).
-void OnApplyLayout()
+// Saves the drafts of all displays to config.ini and restarts a running split once.
+void OnApply()
 {
-    const MapItem* m = PickedItem();
-    if (!m) return;
-    NormalizeLayout(g.draft, g.panelW, g.panelH);
-    g.applied = SerializeLayout(g.draft);
     auto panels = LoadPanels();
-    int idx = ConfigIndex(panels, m->target);
-    if (idx < 0)
+    std::vector<PanelEdit> edits;
+    for (auto& [path, d] : g.drafts)
     {
-        panels.push_back(ConfigFor(m->target));
-        idx = (int)panels.size() - 1;
+        const MapItem* m = ItemFor(path);
+        if (!m) continue; // the display is gone
+        PanelEdit e;
+        e.index = ConfigIndex(panels, m->target);
+        e.fresh = ConfigFor(m->target);
+        LayoutNode n;
+        e.regions = ParseLayout(d.layout, n) ? CountRegions(n) : 0;
+        e.split = d.split && e.regions >= 2;
+        e.layout = d.layout;
+        e.refreshMilliHz = d.refreshMilliHz;
+        e.primary = d.primary;
+        e.primaryChosen = d.primaryChosen;
+        edits.push_back(e);
+        if (e.split)
+            Log(L"gui: '%s': split with %s, refresh %s, main display %d", m->target.friendlyName.c_str(), e.layout.c_str(),
+                e.refreshMilliHz ? (FormatHz(e.refreshMilliHz) + L" Hz").c_str() : L"as in Windows", e.primary);
+        else
+            Log(L"gui: '%s': not split", m->target.friendlyName.c_str());
     }
-    panels[idx].layout = g.applied;
-    if (panels[idx].primary > CountRegions(g.draft)) panels[idx].primary = 0; // that split monitor is gone
-    if (!SavePanels(panels))
+    if (!SavePanels(ApplyPanelEdits(panels, edits)))
     {
         MessageBoxW(g.wnd, L"Could not save config.ini. Check write access to the SplitDisplay folder under ProgramData.", L"SplitDisplay", MB_ICONERROR);
         return;
     }
-    Log(L"gui: layout of '%s' set to %s", m->target.friendlyName.c_str(), g.applied.c_str());
+    g.drafts.clear();
+    LoadEditor();
     RestartIfRunning();
     UpdateStatus();
 }
@@ -2524,7 +2654,7 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         ShowTab(kTabDisplays);
         ApplyTheme();
         InitLayoutControls();
-        LoadDraftFromConfig();
+        LoadEditor();
         UpdateAutostart();
         UpdateAdvancedOptions();
         AddTray();
@@ -2891,8 +3021,8 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDC_EQUAL_GO: OnEqualSplit(); break;
         case IDC_MERGE: OnMerge(); break;
         case IDC_MANUAL_SET: OnManualSet(); break;
-        case IDC_LAYOUT_APPLY: OnApplyLayout(); break;
-        case IDC_LAYOUT_DISCARD: LoadDraftFromConfig(); break;
+        case IDC_LAYOUT_APPLY: OnApply(); break;
+        case IDC_LAYOUT_DISCARD: DiscardDrafts(); break;
         }
         return 0;
     case WM_DESTROY:

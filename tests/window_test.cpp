@@ -4,6 +4,7 @@
 #include "card_flow.h"
 #include "cursor_rate.h"
 #include "log.h"
+#include "panel_edit.h"
 #include "window_fit.h"
 #include "window_stats.h"
 
@@ -206,8 +207,91 @@ static void TestFlow()
     CHECK(FlowCards({}, 500, 12).empty());
 }
 
+// One Apply for the drafts of all displays. Two displays of the same model, told apart by their device path.
+static void TestPanelEdits()
+{
+    auto panel = [](const wchar_t* id, const wchar_t* layout, int refresh, int primary, std::vector<int> scales = {}) {
+        PanelConfig c;
+        c.id = id;
+        c.name = L"Sculptor";
+        c.layout = layout;
+        c.refreshMilliHz = refresh;
+        c.primary = primary;
+        c.scales = std::move(scales);
+        return c;
+    };
+    auto same = [](const PanelConfig& a, const PanelConfig& b) {
+        return a.id == b.id && a.name == b.name && a.layout == b.layout && a.refreshMilliHz == b.refreshMilliHz && a.primary == b.primary &&
+               a.scales == b.scales;
+    };
+    auto edit = [](int index, bool split, const wchar_t* layout, int regions, int refresh, int primary, bool chosen = false) {
+        PanelEdit e;
+        e.index = index;
+        e.split = split;
+        e.layout = layout;
+        e.regions = regions;
+        e.refreshMilliHz = refresh;
+        e.primary = primary;
+        e.primaryChosen = chosen;
+        return e;
+    };
+    const std::vector<PanelConfig> two{ panel(L"A", L"C(1280:L,1280:L)", 120000, 0, { 100, 125 }), panel(L"B", L"C(640:L,1920:L)", 75000, 2, { 150, 100 }) };
+
+    // No drafts: nothing changes.
+    auto out = ApplyPanelEdits(two, {});
+    CHECK(out.size() == 2 && same(out[0], two[0]) && same(out[1], two[1]));
+
+    // The owner's case: the last cut of the first display is undone. It leaves the list; the second
+    // display, same name, keeps its layout, refresh rate, main display and scales.
+    out = ApplyPanelEdits(two, { edit(0, false, L"L", 1, 120000, 0) });
+    CHECK(out.size() == 1 && same(out[0], two[1]));
+    // The same for the second display.
+    out = ApplyPanelEdits(two, { edit(1, false, L"L", 1, 75000, 0) });
+    CHECK(out.size() == 1 && same(out[0], two[0]));
+    // Both: the list is empty.
+    CHECK(ApplyPanelEdits(two, { edit(0, false, L"L", 1, 0, 0), edit(1, false, L"L", 1, 0, 0) }).empty());
+
+    // Refresh rates of both displays in one Apply; layouts, main display and scales stay.
+    out = ApplyPanelEdits(two, { edit(1, true, L"C(640:L,1920:L)", 2, 60000, 2), edit(0, true, L"C(1280:L,1280:L)", 2, 144000, 0) });
+    CHECK(out.size() == 2 && out[0].id == L"A" && out[1].id == L"B");
+    CHECK(out[0].refreshMilliHz == 144000 && out[1].refreshMilliHz == 60000);
+    CHECK(out[0].layout == two[0].layout && out[1].layout == two[1].layout && out[1].primary == 2);
+    CHECK(out[0].scales == two[0].scales && out[1].scales == two[1].scales);
+
+    // A main display chosen on the first display takes the role from the second, which has no draft.
+    out = ApplyPanelEdits(two, { edit(0, true, L"C(1280:L,1280:L)", 2, 120000, 1, true) });
+    CHECK(out.size() == 2 && out[0].primary == 1 && out[1].primary == 0);
+    CHECK(out[1].layout == two[1].layout && out[1].refreshMilliHz == 75000);
+    // A draft that only carries the main display config.ini already had does not take it from anyone.
+    out = ApplyPanelEdits(two, { edit(0, true, L"R(720:L,720:L)", 2, 120000, 0) });
+    CHECK(out[0].layout == L"R(720:L,720:L)" && out[0].primary == 0 && out[1].primary == 2);
+    // "Chosen by Windows" picked on the display that had the role: nobody has it.
+    out = ApplyPanelEdits(two, { edit(1, true, L"C(640:L,1920:L)", 2, 75000, 0, true) });
+    CHECK(out[0].primary == 0 && out[1].primary == 0);
+
+    // A layout with fewer split monitors than the main display's number: Windows chooses again.
+    out = ApplyPanelEdits({ panel(L"B", L"C(640:L,640:L,1280:L)", 0, 3) }, { edit(0, true, L"C(1280:L,1280:L)", 2, 0, 3) });
+    CHECK(out.size() == 1 && out[0].primary == 0 && out[0].layout == L"C(1280:L,1280:L)");
+
+    // A display that joins the list goes to its end with the entry made for it.
+    PanelEdit join = edit(-1, true, L"R(720:L,720:L)", 2, 100000, 2, true);
+    join.fresh = panel(L"C", L"", 0, 0);
+    out = ApplyPanelEdits(two, { join });
+    CHECK(out.size() == 3 && same(out[0], two[0]) && out[1].primary == 0 && out[2].id == L"C");
+    CHECK(out[2].layout == L"R(720:L,720:L)" && out[2].refreshMilliHz == 100000 && out[2].primary == 2 && out[2].scales.empty());
+    // One that is not in the list and is not to be split stays out.
+    PanelEdit stay = edit(-1, false, L"L", 1, 0, 0);
+    stay.fresh = panel(L"C", L"", 0, 0);
+    out = ApplyPanelEdits(two, { stay });
+    CHECK(out.size() == 2 && same(out[0], two[0]) && same(out[1], two[1]));
+    // One leaves and one joins in the same Apply.
+    out = ApplyPanelEdits(two, { edit(0, false, L"L", 1, 0, 0), join });
+    CHECK(out.size() == 2 && out[0].id == L"B" && out[0].primary == 0 && out[1].id == L"C" && out[1].primary == 2);
+}
+
 int main()
 {
+    TestPanelEdits();
     TestRates();
     TestCounters();
     TestFit();
