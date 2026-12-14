@@ -397,6 +397,55 @@ void ForceExtendTopology()
     Log(L"force extend topology: %ld", r);
 }
 
+bool FoldSplitIntoPanels(const std::vector<SplitGroup>& groups)
+{
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    if (!QueryActive(paths, modes)) return false;
+    auto source = [&](const DISPLAYCONFIG_PATH_INFO& p) -> DISPLAYCONFIG_SOURCE_MODE* {
+        if (p.sourceInfo.modeInfoIdx >= modes.size()) return nullptr;
+        auto& mi = modes[p.sourceInfo.modeInfoIdx];
+        return mi.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE ? &mi.sourceMode : nullptr;
+    };
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> keep;
+    std::vector<std::pair<UINT, POINTL>> split; // split monitor index -> where it is on the desktop
+    for (auto& p : paths)
+    {
+        auto n = TargetName(p);
+        if (!StartsWith(n, L"Split "))
+        {
+            keep.push_back(p);
+            continue;
+        }
+        if (auto* s = source(p)) split.push_back({ (UINT)_wtoi(n.c_str() + 6) - 1, s->position });
+    }
+    if (split.empty() || keep.empty()) return false;
+
+    for (auto& g : groups)
+    {
+        bool any = false;
+        POINTL origin{};
+        for (auto& [i, at] : split)
+        {
+            if (i < g.first || i >= g.first + g.count) continue;
+            origin = any ? POINTL{ std::min(origin.x, at.x), std::min(origin.y, at.y) } : at;
+            any = true;
+        }
+        if (!any) continue;
+        for (auto& p : keep)
+        {
+            if (_wcsicmp(TargetDevicePath(p).c_str(), g.panelPath.c_str()) != 0) continue;
+            if (auto* s = source(p)) s->position = origin;
+        }
+    }
+    // Not saved: Windows would keep the split monitors switched off the next time they are plugged.
+    LONG r = SetDisplayConfig((UINT32)keep.size(), keep.data(), (UINT32)modes.size(), modes.data(),
+        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+    Log(L"revert: %zu split monitors off the desktop, panels in their place: %ld", paths.size() - keep.size(), r);
+    return r == ERROR_SUCCESS;
+}
+
 std::wstring GdiNameOfTarget(LUID adapter, UINT32 targetId)
 {
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;

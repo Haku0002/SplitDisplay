@@ -89,6 +89,19 @@ bool IsTargetActive(const wchar_t* namePrefix);
 // Forces an extend topology across connected displays (used as a last-resort recovery).
 void ForceExtendTopology();
 
+// One panel's split monitors on the desktop: "Split first+1" ... "Split first+count".
+struct SplitGroup
+{
+    std::wstring panelPath; // monitor device path of the panel
+    UINT first = 0, count = 0;
+};
+
+// Window mode's way back in one display change: the split monitors leave the desktop and each
+// panel moves from its parking place to where its split monitors are. Unplugging them afterwards
+// changes nothing on the desktop any more. Returns false if there was nothing to do or Windows
+// refused; unplugging then does the whole job, as it always could.
+bool FoldSplitIntoPanels(const std::vector<SplitGroup>& groups);
+
 // GDI device name (\\.\DISPLAYn) of the source driving this target while it is on the desktop, else "".
 std::wstring GdiNameOfTarget(LUID adapter, UINT32 targetId);
 

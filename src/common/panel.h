@@ -56,6 +56,9 @@ struct PanelConfig
 };
 
 std::vector<PanelConfig> LoadPanels();
+// Whether config.ini holds a list of displays to split, an emptied one included. False before the
+// first selection, the only time a display is picked automatically (AutodetectPanel).
+bool PanelsChosen();
 bool SavePanels(const std::vector<PanelConfig>& panels);
 bool Matches(const PanelConfig& c, const PanelTarget& t);
 PanelConfig ConfigFor(const PanelTarget& t);

@@ -18,6 +18,7 @@
 #include "panel.h"
 #include "protocol.h"
 #include "shm.h"
+#include "topology.h"
 
 struct PanelSession
 {
@@ -63,10 +64,10 @@ std::wstring HeartbeatName(DWORD pid);
 std::wstring VirtualName(size_t index);
 bool SpecializedDisplaysLicensed();
 void ClearRuntime();
+std::vector<SplitGroup> RuntimeGroups(); // the running split's panels and their split monitors, from runtime.ini
 int CmdRun(DWORD testSeconds);
 
 // composite.cpp
-extern std::atomic_bool g_hotkeyQuit;
 bool DriverAlive(SharedView& shm, ULONGLONG& nextCheck);
 void HotkeyThread();
 bool AnyVirtualSignal(SdShared* s, const PanelSession& p);

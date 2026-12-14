@@ -132,7 +132,8 @@ static void BuildEdid(UINT index, const SdConfig& cfg, BYTE (&e)[128])
     e[9] = (BYTE)(mfg & 0xFF);
     e[10] = (BYTE)(index + 1); // product code, also used to identify the monitor in ParseMonitorDescription
     e[11] = 0x00;
-    e[12] = (BYTE)(index + 1); // serial
+    const UINT32 serial = 0xF8BCC170u + index; // 32-bit serial number, one per slot
+    memcpy(e + 12, &serial, 4);
     e[16] = 1;                 // week
     e[17] = 2026 - 1990;       // year
     e[18] = 1;
@@ -191,8 +192,12 @@ static void BuildEdid(UINT index, const SdConfig& cfg, BYTE (&e)[128])
     r[11] = 0x0A;
     for (int i = 12; i < 18; i++) r[i] = 0x20;
 
-    // Dummy descriptor.
-    e[108 + 3] = 0x10;
+    // Serial number text descriptor: 13 characters, one text per slot.
+    BYTE* s = e + 108;
+    s[3] = 0xFF;
+    char text[14];
+    sprintf_s(text, "MCV4JVYFMTSE%X", index & 0xF);
+    memcpy(s + 5, text, 13);
 
     BYTE sum = 0;
     for (int i = 0; i < 127; i++) sum += e[i];

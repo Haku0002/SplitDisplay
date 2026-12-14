@@ -79,10 +79,12 @@ static std::vector<std::pair<LUID, UINT32>> CurrentKeys(const std::vector<PanelK
 void RevertTargets(const std::vector<PanelKey>& keys)
 {
     auto targets = CurrentKeys(keys);
+    bool givenBack = false;
     for (auto& [luid, id] : targets)
     {
         auto spec = GetSpecialization(luid, id);
         if (spec.ok && !spec.enabled) continue; // never removed (window mode) or already back
+        givenBack = true;
         for (int i = 0; i < 10; i++)
         {
             Beat();
@@ -100,6 +102,12 @@ void RevertTargets(const std::vector<PanelKey>& keys)
             Sleep(250);
         }
 
+    // Window mode: the panels are on the desktop, parked beside their split monitors. Unplugged
+    // while they were part of the desktop, the split monitors of two displays left Windows busy
+    // rebuilding it: window calls of any program waited 3 s and more, usually twice in a row
+    // (0.6.1, measured from another process). With the desktop given its final shape in one change
+    // first, what is unplugged is no longer part of it, and the same calls wait under a second.
+    if (!givenBack) FoldSplitIntoPanels(RuntimeGroups());
     UnplugVirtual();
     ClearRuntime();
 
@@ -219,7 +227,7 @@ int CmdWatchdog(int argc, wchar_t** argv)
                 if (map) hb = (volatile LONG64*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(LONG64));
             }
             ULONGLONG now = GetTickCount64();
-            LONG64 last = hb ? *hb : 0;
+            LONG64 last = hb ? *hb : 0; // 0: not beating yet, or reverted by itself and on its way out
             if (last && now - (ULONGLONG)last > 6000)
             {
                 reason = L"heartbeat lost";

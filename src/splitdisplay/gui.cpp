@@ -2166,14 +2166,27 @@ void RefreshIfStale(bool rebuildMap)
     UpdateStatus(rebuildMap);
 }
 
+// Whether a start would split anything: a display in the list, or, before the first selection, one
+// the compositor picks by itself (ScanPanels).
+bool AnythingToSplit()
+{
+    return !LoadPanels().empty() || (!PanelsChosen() && AutodetectPanel());
+}
+
 void StartCompositor()
 {
     // When installed, the "SplitDisplay" scheduled task is registered to run elevated:
     // starting it through Task Scheduler needs no UAC prompt.
-    if (IsInstalledAndCurrent() && StartAutostartTask())
+    if (IsInstalledAndCurrent())
     {
-        for (int i = 0; i < 40 && !IsRunning(); i++) Sleep(50);
-        if (IsRunning()) return;
+        // Asked for up to three times: Windows ignores the request while it still counts the task's
+        // last run as running, which it can for a moment after a stop.
+        for (int attempt = 0; attempt < 3 && StartAutostartTask(); attempt++)
+        {
+            for (int i = 0; i < 20 && !IsRunning(); i++) Sleep(50);
+            if (IsRunning()) return;
+        }
+        Log(L"gui: the task did not start the compositor, starting it directly");
     }
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -2381,6 +2394,7 @@ void RestartIfRunning()
     if (!IsRunning()) return;
     Busy([] {
         StopCompositor();
+        if (!AnythingToSplit()) return; // every display was set to not split
         StartCompositor();
         Sleep(1500);
     });
@@ -2945,6 +2959,13 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDC_TAB_DEBUG: ShowTab(LOWORD(wp) - IDC_TAB_DISPLAYS); break;
         case IDC_PICK: OnPick(); break;
         case IDC_START:
+            if (!AnythingToSplit())
+            {
+                ShowSettingsWindow(); // asked from the tray menu, the window may be hidden
+                MessageBoxW(g.wnd, L"No display is set to be split.\n\nOn the Displays tab, click a display, press \"Split this display\" and then \"Apply\".",
+                    L"SplitDisplay", MB_ICONINFORMATION);
+                break;
+            }
             Busy([] {
                 StartCompositor();
                 for (int i = 0; i < 600 && !IsRunning(); i++) Sleep(50);

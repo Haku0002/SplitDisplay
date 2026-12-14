@@ -207,6 +207,11 @@ std::vector<PanelConfig> LoadPanels()
     return out;
 }
 
+bool PanelsChosen()
+{
+    return !Trim(ReadIni(L"SplitDisplay", L"panels")).empty() || !LoadPanels().empty();
+}
+
 bool SavePanels(const std::vector<PanelConfig>& panels)
 {
     wchar_t dir[MAX_PATH];

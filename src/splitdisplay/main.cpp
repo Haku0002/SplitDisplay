@@ -150,7 +150,7 @@ int wmain(int argc, wchar_t** argv)
     if (cmd == L"autodetect")
     {
         // Keeps an existing selection; otherwise picks the only tall display, or the only display.
-        if (!LoadPanels().empty())
+        if (PanelsChosen())
         {
             Log(L"autodetect: keeping the existing selection");
             return 0;

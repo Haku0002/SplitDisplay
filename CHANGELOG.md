@@ -5,14 +5,26 @@ Release 0.6.0 was replaced by 0.6.1 on the day it came out and its downloads wer
 
 ## 0.6.2
 
-Only the settings window changed. Checked with the unit tests, with the window at 320, 480, 640, 900 and 1280
-pixels wide (on no tab a control out of the window sideways or over another; every control of the Displays tab
-reached with the Tab key) and with two runs on hardware in window mode. In one the primary region was switched
-between 1280 and 640 pixels wide: on the 640-pixel region the window was 640 pixels wide with its cards in two
-rows, whether it was open while the region shrank, started on it, minimized or closed to the tray meanwhile, and
-on the 1280-pixel region and after the split stopped it had its usual size again. In the other two displays were
-split: choosing a refresh rate for each wrote and restarted nothing, one *Apply* saved both and restarted the
-split once, and undoing the last cut of one display and applying left that display whole and the other split.
+A settings window that adapts to its size, one *Apply* for the Displays tab, a faster stop in window mode, and
+serial numbers for the split monitors.
+
+Checked with the unit tests, with the window at 320, 480, 640, 900 and 1280 pixels wide (on no tab a control out
+of the window sideways or over another; every control of the Displays tab reached with the Tab key) and with
+three runs of the released package on hardware in window mode:
+
+- The primary region switched between 1280 and 640 pixels wide: on the 640-pixel region the window was 640 pixels
+  wide with its cards in two rows, whether it was open while the region shrank, started on it or closed to the
+  tray meanwhile, and on the 1280-pixel region and after the split stopped it had its usual size again.
+  Known problem: minimized while the region shrinks, the window may come back by itself, and for a few seconds
+  it can still have its old size or controls out of place. In four of five runs it was seen settled, whole on
+  the display with every control in place, within six seconds; the fifth was not looked at again.
+- Two displays split: choosing a refresh rate for each wrote and restarted nothing, one *Apply* saved both and
+  restarted the split once, undoing the last cut of one display and applying left that display whole and the
+  other split, and setting the other to not split stopped the split for good.
+- An update from 0.6.1 with two displays split into five monitors: Windows took the split monitors for new ones
+  and reset the scaling of three; SplitDisplay set it back in that first start, and every split monitor was
+  where it had been, at the same scaling and refresh rate. From the second start on nothing had to be set.
+  What Windows keeps per monitor apart from that (a wallpaper per monitor, for instance) was not looked at.
 
 - The settings window adapts to its size (issue #3). It was 900 pixels wide at 100 % scaling and could not be
   resized, so it did not fit a smaller display: when the primary display became a split region 640 pixels wide,
@@ -38,6 +50,22 @@ split once, and undoing the last cut of one display and applying left that displ
   125 %. Only on a display too small for that is everything drawn smaller, down to half size.
 - A drop-down list opens as wide as its longest entry, also where its box is narrower.
 - The hint under *Manual* on the Displays tab is shorter.
+- Window mode: stopping a split of two displays took up to 8 seconds, and the watchdog could take the compositor
+  for hung and write a hang dump. The split monitors were unplugged while they were part of the desktop, and
+  Windows kept window calls of every program waiting for seconds while it rebuilt the desktop. Now the split
+  monitors leave the desktop and the displays return to their places in one change, and are unplugged after it;
+  the compositor ends as soon as the displays are whole. Measured with two displays and five split monitors:
+  1.4 to 2.2 seconds from the stop to the end of the process (8 stops), before 1.5 to 8.4 (12 stops).
+- Fixed: after a stop, *Apply* could start the next split by the slower direct way, because the compositor gave
+  up its place before it had ended and Task Scheduler ignored the start. It keeps it until it ends, and the
+  settings window asks the task again if needed.
+- A list of displays that was emptied stays empty. With every display set to not split, *Apply* stops the split
+  and does not start it again, *Start split* asks to choose a display, and starting at sign-in does nothing. A
+  display is picked automatically only before the first selection, as on a new install.
+- Driver: every split monitor reports a 32-bit serial number and a serial number text in its EDID, as physical
+  monitors do. It was a one-byte number and no text. Windows takes the split monitors for new ones once, at the
+  first start after the update.
+- A new icon. The README is a short introduction; what it said before is in `docs/MANUAL.md`.
 
 ## 0.6.1
 

@@ -212,6 +212,22 @@ void ClearRuntime()
     DeleteFileW(RuntimePath().c_str());
 }
 
+std::vector<SplitGroup> RuntimeGroups()
+{
+    std::vector<SplitGroup> out;
+    auto path = RuntimePath();
+    int n = (int)GetPrivateProfileIntW(L"Runtime", L"panels", 0, path.c_str());
+    for (int i = 1; i <= n; i++)
+    {
+        auto sec = L"Panel" + std::to_wstring(i);
+        wchar_t id[1024] = {};
+        GetPrivateProfileStringW(sec.c_str(), L"id", L"", id, 1024, path.c_str());
+        SplitGroup g{ id, GetPrivateProfileIntW(sec.c_str(), L"first", 0, path.c_str()), GetPrivateProfileIntW(sec.c_str(), L"count", 0, path.c_str()) };
+        if (!g.panelPath.empty() && g.count) out.push_back(std::move(g));
+    }
+    return out;
+}
+
 #pragma endregion
 
 #pragma region Panels
@@ -220,6 +236,7 @@ struct PanelScan
 {
     std::vector<std::pair<PanelConfig, PanelTarget>> ready; // on the desktop, can be split
     std::vector<PanelTarget> stale;                          // still removed from the desktop by us
+    bool emptied = false;                                    // the user set every display to not split
 };
 
 // Resolves the configured panels to connected targets. A name-only entry must match exactly one
@@ -232,6 +249,12 @@ static PanelScan ScanPanels()
     bool fromConfig = !panels.empty() && LoadPanels().size() == panels.size();
     if (panels.empty())
     {
+        // Only before the first selection: a list the user emptied stays empty.
+        if (PanelsChosen())
+        {
+            scan.emptied = true;
+            return scan;
+        }
         auto guess = AutodetectPanel();
         if (!guess) return scan;
         panels = { ConfigFor(*guess) };
@@ -867,7 +890,7 @@ static bool RunSession(std::vector<PanelSession>& ps, ULONGLONG deadline)
 
 int CmdRun(DWORD testSeconds)
 {
-    HANDLE instance = CreateMutexW(nullptr, TRUE, kInstanceMutexName);
+    CreateMutexW(nullptr, TRUE, kInstanceMutexName); // held until the process ends
     if (GetLastError() == ERROR_ALREADY_EXISTS)
     {
         Log(L"already running");
@@ -884,7 +907,7 @@ int CmdRun(DWORD testSeconds)
     g_heartbeat = (volatile LONG64*)MapViewOfFile(hbMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LONG64));
     Beat();
 
-    std::thread hotkeys(HotkeyThread);
+    std::thread(HotkeyThread).detach();
     winrt::init_apartment();
 
     ULONGLONG deadline = testSeconds ? GetTickCount64() + testSeconds * 1000ULL : 0;
@@ -916,6 +939,11 @@ int CmdRun(DWORD testSeconds)
             loggedOtherSession = false;
         }
         auto scan = ScanPanels();
+        if (scan.emptied)
+        {
+            Log(L"no display is set to be split");
+            break;
+        }
         if (!scan.stale.empty())
         {
             Log(L"%zu panel(s) found off the desktop (stale state), restoring them first", scan.stale.size());
@@ -1052,9 +1080,16 @@ int CmdRun(DWORD testSeconds)
         if (!Nap(3000)) break;
     }
 
-    g_hotkeyQuit = true;
-    hotkeys.join();
+    // The displays are whole again, and nothing is left that Windows does not take back with the
+    // process, so it ends here instead of returning. Leaving the regular way made calls into the
+    // window manager: the hotkey was unregistered, and inside ExitProcess the input method library
+    // unregistered its window classes. Windows keeps such calls waiting while it rebuilds the
+    // desktop (see RevertTargets); in 0.6.1 that took long enough for the watchdog to take the
+    // process for hung (two hang dumps, both in UnregisterClass).
+    // The instance mutex goes with the process: it used to be released first, and a start asked for
+    // while the process was still on its way out was ignored by Task Scheduler (one instance only).
     Log(L"exit");
-    CloseHandle(instance);
+    if (g_heartbeat) InterlockedExchange64(g_heartbeat, 0); // not judged any more, see CmdWatchdog
+    TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }

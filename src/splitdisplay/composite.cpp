@@ -65,13 +65,12 @@ static wdc::DisplayTarget WaitForOwnableTarget(const wdc::DisplayManager& mgr, L
     return nullptr;
 }
 
-std::atomic_bool g_hotkeyQuit = false;
-
+// Lives as long as the process (see the end of CmdRun).
 void HotkeyThread()
 {
     if (!RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12))
         Log(L"warning: could not register Ctrl+Alt+Shift+F12 (%lu)", GetLastError());
-    while (!g_hotkeyQuit)
+    for (;;)
     {
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 100, QS_ALLINPUT);
         MSG msg;
@@ -84,7 +83,6 @@ void HotkeyThread()
             }
         }
     }
-    UnregisterHotKey(nullptr, 1);
 }
 
 bool AnyVirtualSignal(SdShared* s, const PanelSession& p)
